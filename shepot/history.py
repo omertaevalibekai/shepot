@@ -6,7 +6,8 @@ import json
 import threading
 from datetime import datetime
 
-from .config import CONFIG_DIR, HISTORY_PATH
+from . import errlog
+from .config import HISTORY_PATH, atomic_write_text, load_json
 
 
 class History:
@@ -17,24 +18,15 @@ class History:
         self._load()
 
     def _load(self) -> None:
-        if not HISTORY_PATH.exists():
-            return
-        try:
-            data = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return
+        data = load_json(HISTORY_PATH, "history")
         if isinstance(data, list):
             self._items = [i for i in data if isinstance(i, dict)]
 
     def _save(self) -> None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            HISTORY_PATH.write_text(
-                json.dumps(self._items, ensure_ascii=False, indent=1),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+            atomic_write_text(HISTORY_PATH, json.dumps(self._items, ensure_ascii=False, indent=1))
+        except OSError as exc:
+            errlog.exception("history.save", exc)
 
     def add(self, text: str, mode: str, seconds: float) -> None:
         if not text.strip():

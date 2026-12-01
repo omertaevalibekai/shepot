@@ -72,7 +72,7 @@ def test_paste_insert_restores_clipboard(monkeypatch, sent):
     monkeypatch.setattr(inserter, "_blocked_by_uipi", lambda: False)
     monkeypatch.setattr(inserter, "get_clipboard_snapshot", lambda: board["text"])
     monkeypatch.setattr(inserter, "set_clipboard_text", lambda t: board.update(text=t))
-    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d: restored.append(prev))
+    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d, _seq: restored.append(prev))
 
     assert inserter.insert("привет", method="paste") is True
     assert board["text"] == "привет"
@@ -105,7 +105,7 @@ def test_elevated_window_keeps_text_in_clipboard(monkeypatch, sent):
     monkeypatch.setattr(inserter, "_blocked_by_uipi", lambda: True)
     monkeypatch.setattr(inserter, "get_clipboard_snapshot", lambda: board["text"])
     monkeypatch.setattr(inserter, "set_clipboard_text", lambda t: board.update(text=t))
-    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d: restored.append(prev))
+    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d, _seq: restored.append(prev))
     assert inserter.insert("привет", method="paste") is False
     assert board["text"] == "привет" and restored == [] and sent == []
 
@@ -123,7 +123,7 @@ def test_failed_send_keeps_text_in_clipboard(monkeypatch):
     monkeypatch.setattr(inserter, "_blocked_by_uipi", lambda: False)
     monkeypatch.setattr(inserter, "get_clipboard_snapshot", lambda: board["text"])
     monkeypatch.setattr(inserter, "set_clipboard_text", lambda t: board.update(text=t))
-    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d: restored.append(prev))
+    monkeypatch.setattr(inserter, "_restore_clipboard_later", lambda prev, _d, _seq: restored.append(prev))
     assert inserter.insert("привет", method="paste") is False
     assert board["text"] == "привет" and restored == []
 

@@ -8,8 +8,11 @@
     aliases = ["шепот", "dictation"]
     open    = ["claude", "code"]    # что отмечено по умолчанию
     dev     = "npm run dev"         # сервер — вкладка терминала
-    url     = "http://localhost:5173"
-    app     = "dist/Shepot/Shepot.exe"
+    url     = "http://localhost:5173"   # только http(s)
+    app     = "dist/Shepot/Shepot.exe"  # запускается, только если включено ALLOW_APP
+
+.jump.toml может прийти вместе с чужим репозиторием, поэтому url — только
+http(s), а app по умолчанию не запускается вовсе (см. ALLOW_APP).
 
 Терминал — одно окно Windows Terminal с вкладками: Claude, Codex, сервер.
 Окна редактора и терминала встают рядом: редактор слева, терминал справа.
@@ -56,13 +59,66 @@ TERM_CLASSES = {"CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"}
 EDITOR_RATIO = 0.58               # редактор слева занимает 58 % ширины
 
 
+# Запуск app из .jump.toml: файл приходит с репозиторием, а значит может запустить
+# что угодно. Выключено, пока человек сам не разрешит (настройка в приложении).
+ALLOW_APP = False
+# без .bat/.cmd/.ps1/.vbs/.lnk/.url: они запускают произвольные команды и ссылки
+_APP_SAFE_EXT = {".exe", ".html", ".htm", ".pdf"}
+
+
+def safe_url(url: str) -> str:
+    """Только http(s) с хостом; всё прочее (file:, ms-settings:, путь к exe) — пустая строка."""
+    url = (url or "").strip()
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    return url
+
+
+def safe_app(project_path: Path, app: str, allow: bool | None = None) -> Path | None:
+    """Путь к app, который можно открыть, или None.
+
+    Нужны явное разрешение (ALLOW_APP), путь внутри папки проекта (без «..» и
+    абсолютных путей наружу) и существующий файл.
+    """
+    allow = ALLOW_APP if allow is None else allow
+    if not allow or not app:
+        return None
+    root = project_path.resolve()
+    try:
+        target = (project_path / app).resolve()
+    except (OSError, ValueError):
+        return None
+    if target != root and root not in target.parents:
+        return None
+    if not target.is_file() or target.suffix.lower() not in _APP_SAFE_EXT:
+        return None
+    return target
+
+
+ROOT_CANDIDATES = (("Desktop", "AI Projects"), ("Projects",), ("source", "repos"), ("Documents", "GitHub"),
+                   ("Documents", "Projects"), ("dev",), ("code",))
+
+
 def default_root() -> Path:
-    return Path.home() / "Desktop" / "AI Projects"
+    """Первая существующая из привычных папок с проектами; ни одной — Рабочий стол/AI Projects."""
+    home = Path.home()
+    for parts in ROOT_CANDIDATES:
+        candidate = home.joinpath(*parts)
+        if candidate.is_dir():
+            return candidate
+    return home.joinpath(*ROOT_CANDIDATES[0])
 
 
 # ------------------------------------------------------------------ инструменты
 
 _tools: dict[str, str | None] = {}
+_tools_lock = threading.Lock()        # ищет один поток, остальные не запускают PowerShell повторно
+_tools_fast = threading.Event()       # claude, code, wt, git уже известны (shutil.which, миллисекунды)
+_tools_done = threading.Event()       # и codex тоже
 
 
 def _codex_path() -> str | None:
@@ -81,12 +137,30 @@ def _codex_path() -> str | None:
     return str(exe) if exe and exe.exists() else None
 
 
-def tools() -> dict[str, str | None]:
-    """Где лежат claude, codex, code, wt, git. Ищется один раз (codex — около секунды)."""
-    if not _tools:
-        _tools.update(claude=shutil.which("claude"), code=shutil.which("code"),
-                      wt=shutil.which("wt"), git=shutil.which("git"), codex=_codex_path())
-    return _tools
+def tools(wait: float = 0.0) -> dict[str, str | None]:
+    """Где лежат claude, codex, code, wt, git. Ищется один раз (codex — около секунды).
+
+    Если поиск уже идёт в другом потоке (warm_tools), второй раз PowerShell не
+    запускается: ответ — то, что уже известно; codex — None, пока его ищут
+    (или ждать до wait секунд). Так окно прыжка не замирает.
+    """
+    if _tools_done.is_set():
+        return _tools
+    if _tools_lock.acquire(blocking=False):
+        try:
+            if not _tools_done.is_set():
+                _tools.update(claude=shutil.which("claude"), code=shutil.which("code"),
+                              wt=shutil.which("wt"), git=shutil.which("git"), codex=None)
+                _tools_fast.set()
+                _tools["codex"] = _codex_path()
+                _tools_done.set()
+        finally:
+            _tools_lock.release()
+        return _tools
+    _tools_fast.wait(2)
+    if wait:
+        _tools_done.wait(wait)
+    return dict(_tools)
 
 
 def warm_tools() -> None:
@@ -167,6 +241,7 @@ def load_project(path: Path, found: dict | None = None) -> Project:
         for key in ("dev", "url", "app"):
             if key in extra:
                 setattr(project, key, str(extra[key] or ""))
+        project.url = safe_url(project.url)
 
     project.available = {part for part, ok in (
         ("claude", found.get("claude")), ("codex", found.get("codex")), ("code", found.get("code")),
@@ -549,13 +624,14 @@ def launch(project: Project, opts: dict, terminal_only: bool = False) -> Plan:
     if terminal_only:
         return plan
     if project.app and not plan.editor == "reuse":
-        app = Path(project.app) if Path(project.app).is_absolute() else project.path / project.app
-        if app.exists():
+        app = safe_app(project.path, project.app)
+        if app is not None:
             os.startfile(str(app))
             plan.app = True
-    if opts.get("web") and project.url:
+    url = safe_url(project.url)
+    if opts.get("web") and url:
         starting = opts.get("dev") and project.dev and not dev_running
-        threading.Timer(4.0 if starting else 0.0, lambda: os.startfile(project.url)).start()
+        threading.Timer(4.0 if starting else 0.0, lambda: os.startfile(url)).start()
         plan.web = True
     return plan
 

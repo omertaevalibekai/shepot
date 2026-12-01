@@ -8,6 +8,7 @@ from .i18n import t
 
 from .providers import humanize, ProviderError, anthropic_client, openai_client
 from . import errlog
+from .stt import captive_portal_message
 
 LANGUAGE_NAMES = {
     "en": "English",
@@ -86,25 +87,37 @@ def build_system_prompt(cfg) -> str:
 
 # ---------------------------------------------------------------- OpenAI ---
 
+MAX_TOKENS = 8192
+
+
+def _reasoning_model(model: str) -> bool:
+    name = model.lower().split("/")[-1]
+    return name.startswith(("o1", "o3", "o4", "gpt-5"))
+
+
 def _openai(cfg, system: str, text: str) -> str:
     try:
         client = openai_client()
     except ProviderError as exc:
         raise PolishError(str(exc)) from exc
+    model = cfg.get("llm_model") or "gpt-4o-mini"
+    kwargs = {"model": model, "max_completion_tokens": MAX_TOKENS,
+              "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
+    if not _reasoning_model(model):
+        kwargs["temperature"] = 0.2        # рассуждающие модели (o*, gpt-5) temperature не принимают
     try:
-        response = client.chat.completions.create(
-            model=cfg.get("llm_model"),
-            temperature=0.2,
-            max_tokens=4096,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": text},
-            ],
-        )
+        response = client.chat.completions.create(**kwargs)
     except Exception as exc:
         errlog.exception("polish", exc)
         raise PolishError(t("Ошибка обработки текста: {error}", error=humanize(exc))) from exc
-    return response.choices[0].message.content or ""
+    choices = getattr(response, "choices", None)
+    if not choices:                         # SDK отдаёт строку, если пришёл не JSON (портал Wi-Fi, прокси)
+        errlog.record("polish", f"non-JSON response: {str(response)[:200]!r}")
+        raise PolishError(captive_portal_message())
+    choice = choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise PolishError(t("Текст слишком длинный для чистки — вставлен без обработки."))
+    return choice.message.content or ""
 
 
 # ------------------------------------------------------------- Anthropic ---
@@ -117,7 +130,7 @@ def _anthropic(cfg, system: str, text: str) -> str:
     try:
         response = client.messages.create(
             model=cfg.get("anthropic_model"),
-            max_tokens=4096,
+            max_tokens=MAX_TOKENS,
             system=system,
             messages=[{"role": "user", "content": text}],
         )
@@ -125,8 +138,13 @@ def _anthropic(cfg, system: str, text: str) -> str:
         errlog.exception("polish", exc)
         raise PolishError(t("Ошибка обработки текста: {error}", error=humanize(exc))) from exc
 
+    if not hasattr(response, "content"):
+        errlog.record("polish", f"non-JSON response: {str(response)[:200]!r}")
+        raise PolishError(captive_portal_message())
     if getattr(response, "stop_reason", None) == "refusal":
         raise PolishError(t("Модель отклонила обработку этого фрагмента."))
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise PolishError(t("Текст слишком длинный для чистки — вставлен без обработки."))
     return "".join(
         block.text for block in response.content if getattr(block, "type", "") == "text"
     )

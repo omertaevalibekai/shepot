@@ -108,7 +108,7 @@ def check_openai(key: str) -> tuple[bool, str]:
     try:
         from openai import OpenAI
 
-        models = {m.id for m in OpenAI(api_key=key, max_retries=0).models.list()}
+        models = {m.id for m in OpenAI(api_key=key, timeout=15, max_retries=0).models.list()}
     except Exception as exc:
         return False, humanize(exc)
     missing = [m for m in ("gpt-4o-transcribe", "gpt-4o-mini") if m not in models]
@@ -127,7 +127,7 @@ def check_anthropic(key: str) -> tuple[bool, str]:
     except ImportError:
         return False, t("Не установлен пакет anthropic (pip install anthropic).")
     try:
-        anthropic.Anthropic(api_key=key, max_retries=0).models.list()
+        anthropic.Anthropic(api_key=key, timeout=15, max_retries=0).models.list()
     except Exception as exc:
         return False, humanize(exc)
     return True, t("Ключ рабочий.")

@@ -27,7 +27,7 @@ dictation works in ~99 languages.
 | **Hotkeys** | Any key, key combo, a lone right Ctrl/Alt or a mouse button; toggle, push-to-talk, or two separate keys for start and stop; `Esc` cancels |
 | **Engines** | OpenAI cloud or local faster-whisper with no internet |
 | **Insertion** | Via the clipboard, by simulated typing, or copy only |
-| **History** | Recent dictations, in case the text didn't make it to the window |
+| **History** | Recent dictations grouped by day, with search and a Copy button, in case the text didn't make it to the window. A recording that failed because of the network can be sent again from the tray menu |
 | **Interface** | English or Russian, follows Windows by default; switch it in Settings → General |
 | **Live transcription** | Long dictation is cut at pauses and transcribed while you speak, so the text lands almost as soon as you stop |
 | **Window context** | Optional, off by default: names and terms from the window you dictate into are spelled right the first time |

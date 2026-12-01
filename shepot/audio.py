@@ -16,6 +16,8 @@ CHANNELS = 1
 SAMPLE_WIDTH = 2          # 16 бит
 CHUNK = 1024              # ~64 мс — достаточно частые обновления уровня
 FORMAT = pyaudio.paInt16
+# OpenAI принимает файл до 25 МБ: 16 кГц × 16 бит = 32 КБ/с → ~13,6 мин. Берём с запасом.
+MAX_RECORD_SECONDS = 780
 
 
 def _input_devices(pa) -> list[tuple[int, str]]:
@@ -85,6 +87,7 @@ class Recorder:
         self._recording = False
         self._error: str | None = None
         self.on_block = None              # (pcm, громкость) на каждый блок — для распознавания на лету
+        self._zombies: list[threading.Thread] = []    # потоки, зависшие в драйвере
 
     # ------------------------------------------------------------- свойства
     @property
@@ -111,9 +114,15 @@ class Recorder:
         with self._lock:
             if self._recording:
                 return False
+            if self._thread is not None and self._thread.is_alive():
+                # прошлый поток завис в драйвере (отключили Bluetooth): у него своё событие и свой
+                # список блоков, новой записи он не мешает — только помним, чтобы не звать Pa_Terminate
+                self._zombies.append(self._thread)
+                self._thread = None
             self._recording = True
             self._frames = []
             self._error = None
+        max_seconds = min(float(max_seconds), MAX_RECORD_SECONDS)
         try:
             # PyAudio не видит подключённые позже устройства. Пересоздавать его на каждое
             # нажатие дорого (сотни мс), поэтому только когда нужного микрофона нет в списке
@@ -133,10 +142,14 @@ class Recorder:
             with self._lock:
                 self._recording = False
             return False
-        self._stop_evt.clear()
+        # у каждой записи своё событие и свой список блоков: зависший старый поток
+        # не допишет звук в новую запись
+        self._stop_evt = stop_evt = threading.Event()
+        with self._lock:
+            frames = self._frames
         self._thread = threading.Thread(
             target=self._run,
-            args=(stream, max_seconds),
+            args=(stream, max_seconds, stop_evt, frames),
             daemon=True,
             name="shepot-recorder",
         )
@@ -166,9 +179,7 @@ class Recorder:
         if not self.is_recording and self._thread is None:
             return None
         self._stop_evt.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        self._join()
         with self._lock:
             self._recording = False
             frames = self._frames
@@ -180,29 +191,39 @@ class Recorder:
     def cancel(self) -> None:
         """Прерывает запись и выбрасывает накопленное."""
         self._stop_evt.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        self._join()
         with self._lock:
             self._recording = False
             self._frames = []
 
+    def _join(self) -> None:
+        """Ждёт поток записи; завис в драйвере — оставляем ссылку, start() это увидит."""
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            if not self._thread.is_alive():
+                self._thread = None
+
     def close(self) -> None:
         self.cancel()
+        if self._thread is not None or any(th.is_alive() for th in self._zombies):
+            return                        # Pa_Terminate при открытом потоке роняет процесс
         try:
             self._pa.terminate()
         except Exception:
             pass
 
     # ----------------------------------------------------------------- поток
-    def _run(self, stream, max_seconds: float) -> None:
+    def _run(self, stream, max_seconds: float, stop_evt: threading.Event | None = None,
+             frames: list[bytes] | None = None) -> None:
+        stop_evt = stop_evt or self._stop_evt
+        frames = self._frames if frames is None else frames
         try:
             max_chunks = int(max_seconds * RATE / CHUNK)
             read = 0
-            while not self._stop_evt.is_set():
+            while not stop_evt.is_set():
                 data = stream.read(CHUNK, exception_on_overflow=False)
                 with self._lock:
-                    self._frames.append(data)
+                    frames.append(data)
                 read += 1
                 level = _rms(data)
                 if self._on_level is not None:
@@ -218,10 +239,11 @@ class Recorder:
                     if self._on_auto_stop is not None:
                         self._on_auto_stop()
                     break
-        except Exception as exc:  # микрофон занят, отключён и т.п.
-            self._error = str(exc)
-            with self._lock:
-                self._frames = []
+        except Exception as exc:  # микрофон отключили посреди записи
+            # записанное до обрыва не выбрасываем: контроллер распознает его и предупредит
+            self._error = str(exc) or t("устройство отключилось")
+            if not stop_evt.is_set() and self._on_auto_stop is not None:
+                self._on_auto_stop()
         finally:
             if stream is not None:
                 try:

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
-from . import hud
+from . import hud, selection
 from .island_place import PLACE
 from .i18n import t
 
@@ -70,11 +70,11 @@ class EditPanel(QWidget):
         title_font.setPointSizeF(10.5)
         title_font.setWeight(QFont.DemiBold)
         self.title.setFont(title_font)
-        hint = QLabel(t("1–3 или свой текст · Esc"), objectName="hint")
+        self.hint = QLabel(t("1–3 или свой текст · Esc"), objectName="hint")
         top = QHBoxLayout()
         top.setContentsMargins(20, 0, 0, 0)             # место под лампу
         top.addWidget(self.title, 1)
-        top.addWidget(hint)
+        top.addWidget(self.hint)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -104,6 +104,7 @@ class EditPanel(QWidget):
         self._prompt = ""
         self._was_active = False
         self._down = False
+        self._focus_lost = False      # Windows не отдала фокус: ждём щелчка по панели
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
@@ -126,6 +127,7 @@ class EditPanel(QWidget):
         self._target = (PANEL_W, PANEL_H)
         self._closing = None
         self._was_active = False
+        self._set_focus_lost(False)
         self._motion = motion
         self._fade.setOpacity(0.0 if motion else 1.0)
         self.show()
@@ -133,6 +135,35 @@ class EditPanel(QWidget):
         self.activateWindow()          # чтобы 1–3, Esc и набор работали без щелчка
         self.setFocus()
         self._timer.start()
+        QTimer.singleShot(50, lambda: self._check_focus(retry=True))
+
+    # ------------------------------------------------------------- фокус
+    def _check_focus(self, retry: bool) -> None:
+        """Windows иногда не отдаёт фокус (запрет кражи фокуса): тогда цифры
+        ушли бы в чужое окно. Одна повторная попытка, потом — просим щелчок."""
+        if not self.isVisible() or self._closing:
+            return
+        hwnd = int(self.winId())
+        if selection.foreground_window() == hwnd:
+            self._set_focus_lost(False)
+            return
+        if retry:
+            selection.force_foreground(hwnd)
+            QTimer.singleShot(50, lambda: self._check_focus(retry=False))
+            return
+        self._set_focus_lost(True)
+
+    def _set_focus_lost(self, lost: bool) -> None:
+        self._focus_lost = lost
+        self.hint.setText(t("Щёлкните по панели") if lost else t("1–3 или свой текст · Esc"))
+        self.hint.setStyleSheet("color: #ffb340;" if lost else "")
+
+    def mousePressEvent(self, event) -> None:
+        if self._focus_lost:
+            self.activateWindow()
+            self.setFocus()
+            self._set_focus_lost(False)
+        super().mousePressEvent(event)
 
     def choose(self, prompt: str) -> None:
         if self._closing:
@@ -190,6 +221,8 @@ class EditPanel(QWidget):
         if key == Qt.Key_Escape:
             self.cancel()
             return
+        if self._focus_lost:
+            return                     # фокус не наш: цифры могли быть набраны в другом окне
         if not self.field.hasFocus():
             if Qt.Key_1 <= key <= Qt.Key_1 + len(STYLES) - 1:
                 self.choose(STYLES[key - Qt.Key_1][1])
@@ -205,6 +238,8 @@ class EditPanel(QWidget):
         if event.type() == event.Type.ActivationChange:
             if self.isActiveWindow():
                 self._was_active = True
+                if self._focus_lost and selection.foreground_window() == int(self.winId()):
+                    self._set_focus_lost(False)
             elif self._was_active and not self._closing:
                 self.cancel()          # щёлкнули в другое окно — передумали
         super().changeEvent(event)

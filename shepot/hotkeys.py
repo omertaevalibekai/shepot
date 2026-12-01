@@ -25,6 +25,7 @@ import ctypes
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 
@@ -36,6 +37,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 WM_HOTKEY = 0x0312
 WM_INPUT = 0x00FF
 WM_APP_COMMAND = 0x8001
+WM_APP_RAW = 0x8002          # поток приёмника Raw Input разбудил менеджер: пришли события
 PM_REMOVE = 0x0001
 QS_ALLINPUT = 0x04FF
 
@@ -49,6 +51,10 @@ RID_INPUT = 0x10000003
 RIM_TYPEMOUSE, RIM_TYPEKEYBOARD = 0, 1
 RIDEV_REMOVE, RIDEV_INPUTSINK = 0x00000001, 0x00000100
 RI_KEY_BREAK, RI_KEY_E0 = 0x01, 0x02
+# Кнопка мыши нажата (левая, правая, средняя, X1, X2) и прокрутка колеса.
+# Нужны, чтобы Ctrl+щелчок и Ctrl+колесо не сработали как одиночный Ctrl.
+MOUSE_ANY_DOWN = 0x0001 | 0x0004 | 0x0010 | 0x0040 | 0x0100
+MOUSE_WHEEL = 0x0400 | 0x0800
 
 MODIFIERS = {
     "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
@@ -142,6 +148,8 @@ user32.MsgWaitForMultipleObjects.argtypes = [
 user32.PeekMessageW.argtypes = [
     ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
 ]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
 user32.VkKeyScanW.restype = ctypes.c_short
@@ -341,6 +349,287 @@ def _specific_vk(kb: RAWKEYBOARD) -> int:
     return vk
 
 
+# ------------------------------------------------------ общий приёмник Raw Input
+
+# ------------------------------------------------------- собственный ввод Шёпота
+#
+# Raw Input не отличает наш SendInput от чужого: у обоих hDevice == 0. А чужой
+# синтетический ввод отбрасывать нельзя — им живут переназначения PowerToys,
+# AutoHotkey, Logitech, X-Mouse и экранная клавиатура. Поэтому места, которые
+# шлют нажатия, отмечают промежуток времени, и отбрасывается только синтетика
+# с меткой времени внутри такого промежутка. Время берём из самого сообщения
+# (MSG.time), поэтому поздно разобранное событие не путается со свежим.
+
+OWN_INPUT_SLACK_MS = 50          # Raw Input ставит метку чуть позже возврата SendInput
+_OWN_INPUT_KEEP_MS = 10_000      # старые промежутки больше не нужны
+VK_GHOST_MASK = 0xE8             # ghost_hook (отдельный процесс) «гасит» одиночный Alt этой клавишей
+
+_own_lock = threading.Lock()
+_own_spans: list[list] = []      # [начало, конец]; конец None — ещё шлём
+
+
+def _tick_ms() -> int:
+    return int(kernel32.GetTickCount64())
+
+
+def _prune_spans(now: int) -> None:
+    _own_spans[:] = [s for s in _own_spans if s[1] is None or now - s[1] < _OWN_INPUT_KEEP_MS]
+
+
+@contextmanager
+def own_input():
+    """Обернуть отправку нажатий Шёпотом (SendInput, keybd_event):
+    горячие клавиши не примут их за человека. Чужая синтетика вне блока проходит."""
+    span = [_tick_ms(), None]
+    with _own_lock:
+        _prune_spans(span[0])
+        _own_spans.append(span)
+    try:
+        yield
+    finally:
+        with _own_lock:
+            span[1] = _tick_ms()
+
+
+def mark_own_input(seconds: float) -> None:
+    """То же для места, которое не обернуть блоком: ближайшие seconds — наш ввод."""
+    now = _tick_ms()
+    with _own_lock:
+        _prune_spans(now)
+        _own_spans.append([now, now + int(seconds * 1000)])
+
+
+def is_own_input(at_ms: int | None = None) -> bool:
+    """Синтетическое событие с меткой at_ms (GetTickCount, 32 бита) отправил сам Шёпот?"""
+    now = _tick_ms()
+    if at_ms is None:
+        when = now
+    else:                                    # 32-битная метка сообщения → 64-битное время
+        when = now - ((now - at_ms) & 0xFFFFFFFF)
+    with _own_lock:
+        for start, end in _own_spans:
+            if start <= when and (end is None or when <= end + OWN_INPUT_SLACK_MS):
+                return True
+    return False
+
+
+class RawInputHub:
+    """Один приёмник Raw Input на процесс, менеджеры горячих клавиш — его подписчики.
+
+    Windows держит одну регистрацию Raw Input на класс устройства в процессе:
+    последний RegisterRawInputDevices забирает события себе, а RIDEV_REMOVE
+    снимает их у всех. Поэтому регистрирует только хаб: при первом подписчике,
+    которому нужна клавиатура (мышь), и снимает при уходе последнего.
+
+    register(keyboard, mouse, was_keyboard, was_mouse) -> bool — подменяется в тестах;
+    по умолчанию — настоящий поток с окном-приёмником.
+    """
+
+    def __init__(self, register=None) -> None:
+        # Замок только для subscribe/unsubscribe. Поток приёмника его не берёт:
+        # register ждёт этот поток, и общий замок давал взаимную блокировку.
+        self._lock = threading.Lock()
+        self._subs: dict[int, tuple[bool, bool, object]] = {}
+        # Неизменяемый снимок подписчиков для dispatch: читается без замка
+        self._view: tuple[tuple[bool, bool, object], ...] = ()
+        self._active = (False, False)          # (клавиатура, мышь) сейчас зарегистрированы
+        self._register = register
+        self._thread: _RawThread | None = None
+        # Наш собственный ввод отсеивается по own_input(). Флаг — для живых стендов:
+        # принимать и его (например, проверка, которая сама жмёт клавиши через inserter).
+        self.allow_synthetic = False
+
+    @property
+    def active(self) -> tuple[bool, bool]:
+        return self._active
+
+    def subscribe(self, key: int, keyboard: bool, mouse: bool, callback) -> bool:
+        """callback(kind, *data): ("key", vk, down) или ("mouse", флаги кнопок)."""
+        with self._lock:
+            old = self._subs.get(key)
+            self._subs[key] = (keyboard, mouse, callback)
+            if self._sync():
+                self._publish()
+                return True
+            if old is None:                    # не вышло — не числим подписку
+                self._subs.pop(key, None)
+            else:
+                self._subs[key] = old
+            self._sync()
+            self._publish()
+            return False
+
+    def unsubscribe(self, key: int) -> None:
+        with self._lock:
+            if self._subs.pop(key, None) is not None:
+                self._publish()                # события ему больше не идут — сразу
+                self._sync()
+
+    def _publish(self) -> None:
+        self._view = tuple(self._subs.values())
+
+    def _sync(self) -> bool:
+        keyboard = any(k for k, _m, _c in self._subs.values())
+        mouse = any(m for _k, m, _c in self._subs.values())
+        if (keyboard, mouse) == self._active:
+            return True
+        register = self._register or self._real_register
+        ok = bool(register(keyboard, mouse, *self._active))
+        if ok:
+            self._active = (keyboard, mouse)
+        return ok
+
+    def dispatch(self, kind: str, *data) -> None:
+        """Раздать событие подписчикам, которым нужен этот класс устройства."""
+        view = self._view                      # без замка: subscribe может ждать этот поток
+        targets = [cb for k, m, cb in view if (k if kind == "key" else m)]
+        for callback in targets:
+            try:
+                callback(kind, *data)
+            except Exception:                  # один подписчик не мешает другим
+                pass
+
+    def _real_register(self, keyboard: bool, mouse: bool, was_keyboard: bool, was_mouse: bool) -> bool:
+        if self._thread is None:
+            if not (keyboard or mouse):
+                return True
+            self._thread = _RawThread(self)
+        return self._thread.register(keyboard, mouse, was_keyboard, was_mouse)
+
+
+class _Command:
+    """Команда потоку приёмника; отменяется, если её не дождались."""
+
+    def __init__(self, args: tuple) -> None:
+        self.args = args
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.started = False
+        self.cancelled = False
+        self.result = False
+
+
+class _RawThread:
+    """Поток с message-only окном (STATIC, HWND_MESSAGE), куда Windows шлёт WM_INPUT."""
+
+    REGISTER_TIMEOUT = 3.0
+
+    def __init__(self, hub: RawInputHub) -> None:
+        self._hub = hub
+        self._hwnd = None
+        self._thread_id = 0
+        self._commands: queue.Queue = queue.Queue()
+        self._ready = threading.Event()
+        self._raw = RAWINPUT()                 # один буфер на все события: без лишних выделений
+        threading.Thread(target=self._loop, name="shepot-rawinput", daemon=True).start()
+        self._ready.wait(5)
+
+    def register(self, keyboard: bool, mouse: bool, was_keyboard: bool, was_mouse: bool) -> bool:
+        """RegisterRawInputDevices — в потоке, которому принадлежит окно-приёмник.
+
+        Не дождались — команда отменяется, чтобы не выполниться потом: иначе
+        фактическая регистрация разошлась бы с тем, что помнит хаб.
+        """
+        command = _Command((keyboard, mouse, was_keyboard, was_mouse))
+        self._commands.put(command)
+        user32.PostThreadMessageW(self._thread_id, WM_APP_COMMAND, 0, 0)
+        if command.done.wait(self.REGISTER_TIMEOUT):
+            return command.result
+        with command.lock:
+            if not command.started:
+                command.cancelled = True
+                return False
+        command.done.wait()                    # уже выполняется: _apply короткий
+        return command.result
+
+    def _apply(self, keyboard: bool, mouse: bool, was_keyboard: bool, was_mouse: bool) -> bool:
+        devices = []
+        # INPUTSINK: события и тогда, когда активно чужое окно. Флага «без движения
+        # мыши» в Raw Input нет, поэтому мышь регистрируем, только если она нужна.
+        for want, was, usage in ((keyboard, was_keyboard, 0x06), (mouse, was_mouse, 0x02)):
+            if want and not was:
+                devices.append(RAWINPUTDEVICE(0x01, usage, RIDEV_INPUTSINK, self._hwnd))
+            elif was and not want:
+                devices.append(RAWINPUTDEVICE(0x01, usage, RIDEV_REMOVE, None))
+        if not devices:
+            return True
+        array = (RAWINPUTDEVICE * len(devices))(*devices)
+        return bool(user32.RegisterRawInputDevices(array, len(devices), ctypes.sizeof(RAWINPUTDEVICE)))
+
+    def _loop(self) -> None:
+        self._thread_id = kernel32.GetCurrentThreadId()
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._hwnd = user32.CreateWindowExW(
+            0, "STATIC", "shepot-rawinput", 0, 0, 0, 0, 0, HWND_MESSAGE, None, None, None,
+        )
+        self._ready.set()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_APP_COMMAND:
+                self._run_commands()
+                continue
+            if msg.message == WM_INPUT:
+                try:
+                    self._on_input(msg.lParam, msg.time)
+                except Exception:              # одно кривое событие не должно убить клавиши
+                    pass
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _run_commands(self) -> None:
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            with command.lock:
+                if command.cancelled:
+                    continue
+                command.started = True
+            try:
+                command.result = bool(self._apply(*command.args))
+            except Exception:
+                command.result = False
+            command.done.set()
+
+    def _on_input(self, handle, msg_time: int | None = None) -> None:
+        size = wintypes.UINT(ctypes.sizeof(RAWINPUT))
+        got = user32.GetRawInputData(handle, RID_INPUT, ctypes.byref(self._raw), ctypes.byref(size),
+                                     ctypes.sizeof(RAWINPUTHEADER))
+        if got in (0, 0xFFFFFFFF):
+            return
+        raw = self._raw
+        if not raw.header.hDevice and not self._hub.allow_synthetic:
+            # SendInput/keybd_event: отсеиваем только своё, чужие переназначения — нажатия человека
+            if is_own_input(msg_time or None):
+                return
+            if raw.header.dwType == RIM_TYPEKEYBOARD and raw.data.keyboard.VKey == VK_GHOST_MASK:
+                return                         # «гашение» Alt из ghost_hook — не сочетание
+        if raw.header.dwType == RIM_TYPEKEYBOARD:
+            kb = raw.data.keyboard
+            self._hub.dispatch("key", _specific_vk(kb), not (kb.Flags & RI_KEY_BREAK))
+        elif raw.header.dwType == RIM_TYPEMOUSE:
+            flags = raw.data.mouse.s.usButtonFlags
+            if flags:                          # движение без кнопок никому не нужно
+                self._hub.dispatch("mouse", flags)
+
+
+HUB = RawInputHub()
+
+
+def allow_synthetic_input(allow: bool = True) -> None:
+    """Для живых стендов: принимать и собственный ввод Шёпота (own_input) за человека."""
+    HUB.allow_synthetic = allow
+
+
+def raw_devices(bindings) -> tuple[bool, bool]:
+    """Какие устройства Raw Input нужны привязкам: (клавиатура, мышь).
+
+    Мышь нужна и одиночному модификатору: Ctrl+щелчок не должен сработать как Ctrl.
+    """
+    kinds = {b.kind for b in bindings}
+    return "key" in kinds, bool(kinds & {"key", "mouse"})
+
+
 # ------------------------------------------------------------------ manager
 
 class HotkeyManager:
@@ -359,7 +648,7 @@ class HotkeyManager:
         self._on_cancel = on_cancel
         self._commands: queue.Queue = queue.Queue()
         self._thread_id = 0
-        self._hwnd = None
+        self._raw_events: queue.Queue = queue.Queue()
         self._ready = threading.Event()
         self._mode = "toggle"
         self._bindings: dict[str, Binding] = {}
@@ -416,10 +705,6 @@ class HotkeyManager:
         msg = wintypes.MSG()
         # Создать очередь сообщений потока до того, как в неё начнут писать.
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        # Окно-приёмник для Raw Input: сообщение WM_INPUT адресуется окну.
-        self._hwnd = user32.CreateWindowExW(
-            0, "STATIC", "shepot-hotkeys", 0, 0, 0, 0, 0, HWND_MESSAGE, None, None, None,
-        )
         self._ready.set()
         while True:
             user32.MsgWaitForMultipleObjects(0, None, False, POLL_MS, QS_ALLINPUT)
@@ -432,11 +717,9 @@ class HotkeyManager:
                 elif msg.message == WM_APP_COMMAND:
                     self._run_commands()
                     continue
-                elif msg.message == WM_INPUT:
-                    try:
-                        self._on_raw(msg.lParam)
-                    except Exception:      # одно кривое событие не должно убить клавиши
-                        pass
+                elif msg.message == WM_APP_RAW:
+                    self._drain_raw()
+                    continue
                 user32.DispatchMessageW(ctypes.byref(msg))
             self._poll()
 
@@ -467,8 +750,9 @@ class HotkeyManager:
                     return t("сочетание {key} уже занято другой программой — выберите другое", key=display(binding.text))
                 return t("Windows не приняла сочетание {key} (код {code})", key=display(binding.text), code=code)
             self._registered.append(HOTKEY_IDS[slot])
-        if any(b.raw for b in bindings.values()):
-            if not self._raw_input(True):
+        keyboard, mouse = raw_devices(bindings.values())
+        if keyboard or mouse:
+            if not self._raw_input(True, keyboard, mouse):
                 self._clear()
                 return t("Windows не дала слушать клавиатуру и мышь (код {code})", code=ctypes.get_last_error())
         self._mode, self._bindings, self._cancel_vk = mode, bindings, cancel_vk
@@ -488,15 +772,41 @@ class HotkeyManager:
         self._raw_down.clear()
         self._dirty.clear()
 
-    def _raw_input(self, enable: bool) -> bool:
-        devices = (RAWINPUTDEVICE * 2)()
-        flags = RIDEV_INPUTSINK if enable else RIDEV_REMOVE
-        target = self._hwnd if enable else None
-        devices[0] = RAWINPUTDEVICE(0x01, 0x06, flags, target)   # клавиатура
-        devices[1] = RAWINPUTDEVICE(0x01, 0x02, flags, target)   # мышь
-        ok = bool(user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE)))
-        self._raw_on = enable and ok
+    def _raw_input(self, enable: bool, keyboard: bool = False, mouse: bool = False) -> bool:
+        """Подписка на общий приёмник Raw Input (регистрирует и снимает его хаб)."""
+        if not enable:
+            HUB.unsubscribe(id(self))
+            self._raw_on = False
+            while not self._raw_events.empty():          # хвост старых событий не нужен
+                try:
+                    self._raw_events.get_nowait()
+                except queue.Empty:
+                    break
+            return True
+        ok = HUB.subscribe(id(self), keyboard, mouse, self._post_raw)
+        self._raw_on = ok
         return ok
+
+    def _post_raw(self, kind: str, *data) -> None:
+        """Вызывается в потоке хаба: переносим событие в поток менеджера."""
+        self._raw_events.put((kind, *data))
+        user32.PostThreadMessageW(self._thread_id, WM_APP_RAW, 0, 0)
+
+    def _drain_raw(self) -> None:
+        while True:
+            try:
+                event = self._raw_events.get_nowait()
+            except queue.Empty:
+                return
+            if not self._raw_on:
+                continue
+            try:
+                if event[0] == "key":
+                    self._raw_key(event[1], event[2])
+                else:
+                    self._raw_mouse(event[1])
+            except Exception:                  # одно кривое событие не должно убить клавиши
+                pass
 
     # -------------------------------------------------------------- события
     def _slot_down(self, slot: str) -> None:
@@ -538,42 +848,36 @@ class HotkeyManager:
             return
         self._slot_down(slot)
 
-    def _on_raw(self, handle) -> None:
-        size = wintypes.UINT(0)
-        header = ctypes.sizeof(RAWINPUTHEADER)
-        user32.GetRawInputData(handle, RID_INPUT, None, ctypes.byref(size), header)
-        if not size.value:
+    def _raw_mouse(self, flags: int) -> None:
+        if flags & (MOUSE_ANY_DOWN | MOUSE_WHEEL):
+            # щелчок или колесо при зажатом одиночном модификаторе: Ctrl+щелчок, а не команда
+            self._mark_dirty()
+        for slot, binding in self._bindings.items():
+            if binding.kind != "mouse":
+                continue
+            down_flag, up_flag = MOUSE_BUTTONS[binding.text]
+            if flags & down_flag:
+                self._slot_down(slot)
+            if flags & up_flag:
+                self._slot_up(slot)
+
+    def _mark_dirty(self) -> None:
+        if time.monotonic() < self._ignore_until:
             return
-        buffer = ctypes.create_string_buffer(size.value)
-        if user32.GetRawInputData(handle, RID_INPUT, buffer, ctypes.byref(size), header) != size.value:
-            return
-        raw = ctypes.cast(buffer, ctypes.POINTER(RAWINPUT)).contents
-        if raw.header.dwType == RIM_TYPEKEYBOARD:
-            kb = raw.data.keyboard
-            self._raw_key(_specific_vk(kb), not (kb.Flags & RI_KEY_BREAK))
-        elif raw.header.dwType == RIM_TYPEMOUSE:
-            flags = raw.data.mouse.s.usButtonFlags
-            for slot, binding in self._bindings.items():
-                if binding.kind != "mouse":
-                    continue
-                down_flag, up_flag = MOUSE_BUTTONS[binding.text]
-                if flags & down_flag:
-                    self._slot_down(slot)
-                if flags & up_flag:
-                    self._slot_up(slot)
+        for slot in self._raw_down:
+            if slot not in self._dirty:
+                self._dirty.add(slot)
+                if self._mode == "ptt" and self._held:
+                    self._held = False
+                    self._on_cancel()
 
     def _raw_key(self, vk: int, down: bool) -> None:
         mine = [s for s, b in self._bindings.items() if b.kind == "key" and b.vk == vk]
         if not mine:
-            if down and time.monotonic() >= self._ignore_until:
+            if down:
                 # Нажали другую клавишу, пока зажат наш модификатор: это было
                 # сочетание вроде Ctrl+C, а не команда Шёпоту.
-                for slot in self._raw_down:
-                    if slot not in self._dirty:
-                        self._dirty.add(slot)
-                        if self._mode == "ptt" and self._held:
-                            self._held = False
-                            self._on_cancel()
+                self._mark_dirty()
             return
         for slot in mine:
             if down:

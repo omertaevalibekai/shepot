@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import winsound
@@ -24,7 +25,7 @@ from .history import History
 from .history_ui import HistoryDialog
 from .stats_ui import StatsDialog
 from .hotkeys import HotkeyManager
-from . import claude_bridge
+from . import claude_bridge, ios
 from .claude_island import ClaudeIsland
 from .edit_panel import EditPanel
 from .jump_panel import JumpPanel
@@ -54,6 +55,9 @@ def process_deadline(seconds: float) -> float:
     return PROCESS_BASE_S + PROCESS_PER_AUDIO_S * max(0.0, seconds)
 
 
+JOB_THREADS = {"shepot-pipeline", "shepot-insert", "shepot-edit", "shepot-claude-reply"}
+
+
 class _Job:
     """Одна диктовка в обработке. Брошенная (Esc, дедлайн) — её поздний результат не вставляется."""
 
@@ -61,6 +65,9 @@ class _Job:
         self.seconds = seconds
         self.transcript: str | None = None        # распознано; чистка ещё может идти
         self.abandoned = False
+        self.raw_delivered = False                # по дедлайну вставлен сырой текст
+        self.edit = False                         # правка выделенного, а не диктовка
+        self.wav: bytes | None = None             # запись — чтобы повторить, если сервер не ответил
 
 
 def make_icon(color: QColor) -> QIcon:
@@ -103,6 +110,8 @@ def _safe_beep(frequency: int, duration: int) -> None:
 class Controller(QObject):
     # сигналы приходят из потоков keyboard/записи — Qt сам ставит их в очередь
     requestStart = Signal()
+    internalError = Signal()                  # упал поток задачи — не оставлять «обработку» навсегда
+    mainThreadError = Signal()                # исключение в слоте Qt
     requestFinish = Signal()
     requestCancel = Signal()
     levelChanged = Signal(float)
@@ -150,6 +159,8 @@ class Controller(QObject):
         self._selection_ready.set()
         self._job_is_edit = False
         self._polish_warning = ""                  # чистка не удалась: покажем после вставки
+        self._failed_audio: tuple[bytes, float] | None = None   # запись, которая не распозналась
+        self._deliver_to_clipboard = False                       # повтор из меню: результат — в буфер
         self._target_window = 0
         self._target_is_terminal = False
         self._target_app = ""
@@ -210,6 +221,10 @@ class Controller(QObject):
         self.edit_panel.chosen.connect(self._run_edit)
         self.edit_panel.cancelled.connect(self._edit_cancelled)
 
+        self.internalError.connect(self._recover)
+        self.mainThreadError.connect(lambda: self._recover(only_without_job=True))
+        self._chain_excepthooks()
+
         self.tray = QSystemTrayIcon(make_icon(IDLE_COLOR))
         self.tray.activated.connect(self._tray_activated)
         self._build_menu()
@@ -269,6 +284,12 @@ class Controller(QObject):
         )
         self.clipshot_action.toggled.connect(self.set_clipshot)
         menu.addAction(self.clipshot_action)
+
+        self.retry_action = QAction(t("Повторить распознавание"), menu)
+        self.retry_action.setToolTip(t("Отправить ещё раз запись, которая не распозналась"))
+        self.retry_action.setVisible(self._failed_audio is not None)
+        self.retry_action.triggered.connect(self.retry_failed)
+        menu.addAction(self.retry_action)
 
         self.jump_action = QAction(t("Прыжок в проект…"), menu)
         self.jump_action.triggered.connect(self.open_jump)
@@ -345,7 +366,8 @@ class Controller(QObject):
 
     def _set(self, key: str, value) -> None:
         self.cfg.set(key, value)
-        self.cfg.save()
+        if not self.cfg.save():
+            self._show_error(t("Настройка не сохранилась: файл занят другой программой. Подробности в журнале ошибок"))
         self._update_tooltip()
 
     # ------------------------------------------------------------ скриншоты
@@ -646,18 +668,28 @@ class Controller(QObject):
         if self.cfg.get("hud"):
             self.hud.show_state("processing", t("Переписываю"), from_width=width)
         snapshot = _Snapshot(self.cfg.as_dict())
+        # правка — такая же задача, как диктовка: Esc её бросает, дедлайн не даёт висеть минутами
+        job = self._job = _Job(max(5.0, len(source) / 60))
+        job.edit = True
+        QTimer.singleShot(int(process_deadline(job.seconds) * 1000), lambda: self._job_timeout(job))
 
         def work() -> None:
             try:
                 text = polish.edit(source, instruction, snapshot)
             except Exception as exc:                  # сеть, ключ, отказ модели
-                self.failed.emit(t("Не переписал: {error}", error=exc))
+                if not job.abandoned:
+                    self.jobFailed.emit(job, t("Не переписал: {error}", error=exc))
                 return
-            self.editReady.emit(text)
+            if not job.abandoned:
+                self.editReady.emit(text)
 
         threading.Thread(target=work, daemon=True, name="shepot-edit").start()
 
     def _deliver_edit(self, text: str) -> None:
+        job = self._job
+        if job is None or not job.edit or job.abandoned:
+            return                                    # Esc или дедлайн уже бросили эту правку
+        self._job = None
         self._busy = False
         self.tray.setIcon(make_icon(IDLE_COLOR))
         self._job_is_edit = True
@@ -706,13 +738,20 @@ class Controller(QObject):
             _beep(660, 55)
 
         error = self.recorder.error
-        if error:
+        seconds = _wav_seconds(wav) if wav else 0.0
+        if error and seconds < float(self.cfg.get("min_seconds")):
             if live_job is not None:
                 live_job.cancel()
             self._show_error(t("Микрофон недоступен: {error}", error=error))
             return
+        if error:
+            # микрофон отключили посреди речи — распознаём то, что успели записать
+            errlog.record("mic", f"input lost after {seconds:.1f} s: {error}")
+            if live_job is not None:
+                live_job.cancel()
+                live_job = None
+            self._polish_warning = t("микрофон отключился, распознано записанное до обрыва")
 
-        seconds = _wav_seconds(wav)
         if seconds < float(self.cfg.get("min_seconds")):
             if live_job is not None:
                 live_job.cancel()
@@ -725,6 +764,7 @@ class Controller(QObject):
         if self.cfg.get("hud"):
             self.hud.show_state("processing")
         job = self._job = _Job(seconds)
+        job.wav = wav
         QTimer.singleShot(int(process_deadline(seconds) * 1000), lambda: self._job_timeout(job))
         threading.Thread(
             target=self._process, args=(wav, seconds, live_job, self._ctx, job), daemon=True,
@@ -749,6 +789,10 @@ class Controller(QObject):
         job = self._job
         if job is None or not self._busy:
             return
+        # Esc читается глобально: в другом окне он закрывает чужую подсказку, а не нашу обработку
+        foreground = selection.foreground_window()
+        if not job.edit and foreground and self._target_window and foreground != self._target_window:
+            return
         self._abandon(job)
         errlog.record("cancel", f"processing cancelled by user after stage={'polish' if job.transcript else 'stt'}")
         if self.cfg.get("hud"):
@@ -768,10 +812,16 @@ class Controller(QObject):
         if job is not self._job or job.abandoned:
             return
         limit = round(process_deadline(job.seconds))
+        if job.edit:
+            errlog.record("timeout", f"rewrite gave no answer in {limit} s")
+            self._abandon(job)
+            self._show_error(t("Сервер не ответил за {seconds} с — попробуйте ещё раз", seconds=limit))
+            return
         transcript = job.transcript
         if transcript is not None and transcript.strip():
             errlog.record("timeout", f"polish gave no answer in {limit} s; raw transcript inserted")
             job.abandoned = True
+            job.raw_delivered = True
             self._job = None
             self._polish_warning = t("нет ответа за {seconds} с", seconds=limit)
             self._deliver(transcript, job.seconds)
@@ -779,10 +829,14 @@ class Controller(QObject):
         errlog.record("timeout", f"speech recognition gave no answer in {limit} s")
         self._abandon(job)
         self._show_error(t("Сервер не ответил за {seconds} с — попробуйте ещё раз", seconds=limit))
+        if job.wav:
+            self._failed_audio = (job.wav, job.seconds)
+            self.retry_action.setVisible(True)
 
     def _job_done(self, job: _Job, text: str) -> None:
         if job.abandoned or job is not self._job:
-            if text.strip():                          # поздний ответ: не вставляем, но и не теряем
+            # поздний ответ: не вставляем, но и не теряем (сырой по дедлайну уже в истории)
+            if text.strip() and not job.raw_delivered:
                 self.history.add(text, self.cfg.get("mode"), job.seconds)
             return
         self._job = None
@@ -793,6 +847,38 @@ class Controller(QObject):
             return
         self._job = None
         self._show_error(message)
+        if self._failed_audio is not None and not job.edit:
+            self.retry_action.setVisible(True)
+            if self.cfg.get("hud"):
+                self.hud.show_state("error", message, hide_after=5.0,
+                                    hint=t("Запись сохранена: «Повторить распознавание» в меню значка"))
+
+    def retry_failed(self) -> None:
+        """Отправляет ещё раз запись, которая не распозналась (сеть, 429, дедлайн)."""
+        failed = self._failed_audio
+        if failed is None or self._busy or self.recorder.is_recording:
+            return
+        wav, seconds = failed
+        self._failed_audio = None
+        self.retry_action.setVisible(False)
+        self._selection = None
+        self._selection_ready.set()
+        self._job_reply = None
+        self._target_window = 0               # повтор запускают из меню трея: прежнее окно уже не активно
+        self._deliver_to_clipboard = True     # поэтому текст — в буфер, а не Ctrl+V куда попало
+        self._stopped_at = time.monotonic()
+        self._busy = True
+        self.tray.setIcon(make_icon(BUSY_COLOR))
+        if self.cfg.get("hud"):
+            self.hud.show_state("processing")
+        ready = threading.Event()
+        ready.set()
+        ctx = ({"ctx": context.WindowContext()}, ready)
+        job = self._job = _Job(seconds)
+        job.wav = wav
+        QTimer.singleShot(int(process_deadline(seconds) * 1000), lambda: self._job_timeout(job))
+        threading.Thread(target=self._process, args=(wav, seconds, None, ctx, job), daemon=True,
+                         name="shepot-pipeline").start()
 
     def _job_polish_failed(self, job: _Job, message: str) -> None:
         if job.abandoned or job is not self._job:
@@ -803,7 +889,7 @@ class Controller(QObject):
         if job is None:
             job = self._job = _Job(seconds)
         snapshot = _Snapshot(self.cfg.as_dict())
-        self._selection_ready.wait(1.0)               # очень короткая запись: выделение ещё в пути
+        self._selection_ready.wait(4.0)               # очень короткая запись: выделение ещё в пути
         if self._selection:
             if live_job is not None:
                 live_job.cancel()
@@ -820,10 +906,12 @@ class Controller(QObject):
                 transcript = stt.transcribe(wav, snapshot, hint=hint)
             transcript = learn.apply(transcript, snapshot.get("replacements") or {})
         except stt.SttError as exc:
+            self._failed_audio = (wav, seconds)       # запись не теряем: её можно отправить ещё раз
             self.jobFailed.emit(job, str(exc))
             return
         except Exception as exc:                      # не роняем трей из-за сети
             errlog.exception("pipeline", exc)
+            self._failed_audio = (wav, seconds)
             self.jobFailed.emit(job, t("Непредвиденная ошибка: {error}", error=exc))
             return
         job.transcript = transcript                   # дедлайн во время чистки вставит хотя бы это
@@ -855,6 +943,8 @@ class Controller(QObject):
         # вставка спит между нажатиями — уводим её с потока интерфейса,
         # иначе индикатор замирает на время доставки
         method = self.cfg.get("insert_method")
+        if self._deliver_to_clipboard:
+            method, self._deliver_to_clipboard = "clipboard", False
         restore = bool(self.cfg.get("restore_clipboard"))
         delay = float(self.cfg.get("restore_delay"))
 
@@ -880,8 +970,14 @@ class Controller(QObject):
             try:
                 claude_reply.send(session.pid, text)
             except Exception as exc:
-                inserter.set_clipboard_text(text)    # не потерять продиктованное
-                self.replyFailed.emit(t("Не отправил в {session}: {error}. Текст в буфере", session=session.name, error=exc))
+                errlog.exception("claude-reply", exc)
+                try:
+                    inserter.set_clipboard_text(text)    # не потерять продиктованное
+                    where = t("Текст в буфере")
+                except Exception:
+                    where = t("Текст в истории")
+                self.replyFailed.emit(t("Не отправил в {session}: {error}.", session=session.name, error=exc)
+                                      + " " + where)
                 return
             self.claude_bridge.replied(session)
             self.stats.record(stats.count_words(text), seconds,
@@ -971,6 +1067,35 @@ class Controller(QObject):
         self._polish_warning = ""
         self._show_error(t("Не вставил: {error}. Текст сохранён в истории", error=error))
 
+    def _chain_excepthooks(self) -> None:
+        """Исключение в слоте или потоке не должно оставить остров в «обработке» навсегда."""
+        previous, previous_thread = sys.excepthook, threading.excepthook
+
+        def hook(kind, value, tb):
+            previous(kind, value, tb)
+            self.mainThreadError.emit()
+
+        def thread_hook(args):
+            previous_thread(args)
+            # только потоки самой диктовки: падение фонового «обучения» не должно бросать
+            # исправную текущую задачу
+            if args.thread is not None and args.thread.name in JOB_THREADS:
+                self.internalError.emit()
+
+        sys.excepthook = hook
+        threading.excepthook = thread_hook
+
+    def _recover(self, only_without_job: bool = False) -> None:
+        if not self._busy or self.recorder.is_recording:
+            return
+        if only_without_job and self._job is not None:
+            return                    # задача жива и сама дойдёт до результата или дедлайна
+        job, self._job = self._job, None
+        if job is not None:
+            job.abandoned = True
+        self._job_reply = None
+        self._show_error(t("Внутренняя ошибка — подробности в журнале ошибок"))
+
     def _show_error(self, message: str) -> None:
         errlog.record("shown", message)
         self._busy = False
@@ -1033,6 +1158,7 @@ class Controller(QObject):
             self._stats_dialog.raise_()
             self._stats_dialog.activateWindow()
             return
+        ios.set_theme(self.cfg.get("ui_theme") or "dark")
         dialog = StatsDialog(self.stats)
         self._stats_dialog = dialog
         dialog.exec()
@@ -1043,6 +1169,7 @@ class Controller(QObject):
             self._history_dialog.raise_()
             self._history_dialog.activateWindow()
             return
+        ios.set_theme(self.cfg.get("ui_theme") or "dark")
         dialog = HistoryDialog(self.history)
         self._history_dialog = dialog
         dialog.exec()
@@ -1062,6 +1189,7 @@ class Controller(QObject):
         self.ghost.stop()                      # помощник вернёт окна непрозрачными
         self.claude_bridge.stop()
         self.recorder.close()
+        inserter.flush_pending_restore()       # вышли сразу после вставки — вернуть человеку его буфер
         self.hud.hide_now()
         self.tray.hide()
         self.app.quit()

@@ -14,11 +14,11 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLineEdit, QWidget
 
-from . import jump
+from . import jump, selection
 from .i18n import plural, t
 
 PAD = 16                      # поле под тень
@@ -98,6 +98,7 @@ class JumpPanel(QWidget):
         self._scroll = 0
         self._hits: list[tuple[QRectF, str, object]] = []   # области щелчка
         self._was_active = False
+        self._focus_lost = False      # Windows не отдала фокус: ждём щелчка по панели
         self._generation = 0
         self.statusReady.connect(self._on_status)
 
@@ -117,11 +118,33 @@ class JumpPanel(QWidget):
         area = screen.availableGeometry()
         self.move(area.center().x() - self.width() // 2, area.top() + int(area.height() * 0.14))
         self._was_active = False
+        self._focus_lost = False
         self.show()
         self.raise_()
         self.activateWindow()
         self.field.setFocus()
+        QTimer.singleShot(50, lambda: self._check_focus(retry=True))
         self._load_status(projects)
+
+    def _check_focus(self, retry: bool) -> None:
+        """Windows иногда не отдаёт фокус (запрет кражи фокуса): одна повторная
+        попытка, потом — подсказка «Щёлкните по панели»."""
+        if not self.isVisible():
+            return
+        hwnd = int(self.winId())
+        if selection.foreground_window() == hwnd:
+            self._set_focus_lost(False)
+            return
+        if retry:
+            selection.force_foreground(hwnd)
+            QTimer.singleShot(50, lambda: self._check_focus(retry=False))
+            return
+        self._set_focus_lost(True)
+
+    def _set_focus_lost(self, lost: bool) -> None:
+        if self._focus_lost != lost:
+            self._focus_lost = lost
+            self.update()
 
     def close_panel(self) -> None:
         self.hide()
@@ -237,6 +260,8 @@ class JumpPanel(QWidget):
     def eventFilter(self, obj, event) -> bool:
         if obj is self.field and event.type() == QEvent.KeyPress:
             key, mods = event.key(), event.modifiers()
+            if self._focus_lost and Qt.Key_0 <= key <= Qt.Key_9:
+                return True                # фокус не наш, пока по панели не щёлкнут
             if mods & Qt.AltModifier and Qt.Key_1 <= key <= Qt.Key_5:
                 self._toggle(jump.PARTS[key - Qt.Key_1])
                 return True
@@ -272,6 +297,10 @@ class JumpPanel(QWidget):
         self.setCursor(Qt.PointingHandCursor if kind else Qt.ArrowCursor)
 
     def mousePressEvent(self, event) -> None:
+        if self._focus_lost:
+            self.activateWindow()
+            self.field.setFocus()
+            self._set_focus_lost(False)
         kind, value = self._hit(event.position())
         shift = bool(event.modifiers() & Qt.ShiftModifier)
         if kind == "row":
@@ -293,6 +322,8 @@ class JumpPanel(QWidget):
         if event.type() == QEvent.ActivationChange:
             if self.isActiveWindow():
                 self._was_active = True
+                if self._focus_lost and selection.foreground_window() == int(self.winId()):
+                    self._set_focus_lost(False)
             elif self._was_active and self.isVisible():
                 self.close_panel()          # щёлкнули мимо
         super().changeEvent(event)
@@ -566,6 +597,10 @@ class JumpPanel(QWidget):
 
     def _paint_foot(self, p: QPainter, area: QRectF) -> None:
         p.setFont(self.f_small)
+        if self._focus_lost:
+            p.setPen(ORANGE)
+            p.drawText(area, Qt.AlignVCenter | Qt.AlignLeft, t("Щёлкните по панели"))
+            return
         p.setPen(DIM)
         p.drawText(area, Qt.AlignVCenter | Qt.AlignLeft,
                    t("Enter — открыть    Shift+Enter — только терминал    Alt+1…5 — что открыть    "

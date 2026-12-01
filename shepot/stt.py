@@ -14,6 +14,20 @@ class SttError(RuntimeError):
     pass
 
 
+_HTML_MARKERS = ("<!doctype", "<html", "<head", "<body", "<script", "<?xml")
+
+
+def looks_like_html(text: str) -> bool:
+    """Портал входа в Wi-Fi, прокси или капча отвечают кодом 200 со страницей вместо текста."""
+    head = (text or "").lstrip()[:512].lower()
+    return head.startswith("<") and any(marker in head for marker in _HTML_MARKERS)
+
+
+def captive_portal_message() -> str:
+    return t("Сеть подменила ответ сервера — похоже на страницу входа в Wi-Fi или прокси. "
+             "Откройте браузер, войдите в сеть и повторите.")
+
+
 # ---------------------------------------------------------------- OpenAI ---
 
 def _transcribe_openai(wav: bytes, model: str, language: str | None, hint: str) -> str:
@@ -34,7 +48,11 @@ def _transcribe_openai(wav: bytes, model: str, language: str | None, hint: str) 
         errlog.exception("stt", exc)
         raise SttError(t("Ошибка распознавания: {error}", error=humanize(exc))) from exc
     # при response_format="text" SDK отдаёт строку
-    return result if isinstance(result, str) else getattr(result, "text", "")
+    text = result if isinstance(result, str) else getattr(result, "text", "")
+    if not isinstance(text, str) or looks_like_html(text):
+        errlog.record("stt", f"non-text response: {str(text)[:200]!r}")
+        raise SttError(captive_portal_message())
+    return text
 
 
 # --------------------------------------------------------- faster-whisper ---
