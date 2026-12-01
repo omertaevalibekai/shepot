@@ -117,8 +117,8 @@ class ClaudeIsland(QWidget):
         self.code.setTextInteractionFlags(Qt.TextSelectableByMouse)
         mono = QFont("Consolas"); mono.setPointSizeF(10)
         self.code.setFont(mono)
-        self.allow_btn = QPushButton(t("Разрешить") + "   Enter", objectName="allow")
-        self.deny_btn = QPushButton(t("Отказать") + "   Esc")
+        self.allow_btn = QPushButton(t("Разрешить"), objectName="allow")
+        self.deny_btn = QPushButton(t("Отказать"))
         self.always_btn = QPushButton(t("Всегда так"))
         for b in (self.allow_btn, self.deny_btn, self.always_btn):
             b.setCursor(Qt.PointingHandCursor)
@@ -403,11 +403,9 @@ class ClaudeIsland(QWidget):
         self.drag.double_click(event)
 
     def keyPressEvent(self, event) -> None:
-        if self.view == "perm" and event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._decide(True)
-        elif self.view == "perm" and event.key() == Qt.Key_Escape:
-            self._decide(False)
-        elif self.view == "list" and event.key() == Qt.Key_Escape:
+        # Разрешение — только мышью: окно не берёт фокус (WA_ShowWithoutActivating), а
+        # Enter, случайно попавший сюда после щелчка, не должен подтверждать команду.
+        if self.view == "list" and event.key() == Qt.Key_Escape:
             self._go("compact")
         else:
             super().keyPressEvent(event)

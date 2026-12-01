@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 import threading
 
@@ -16,7 +17,9 @@ from .app import APP_TITLE, Controller
 from .config import Config
 from .i18n import set_language, t
 
-MUTEX_NAME = "Global\\ShepotSingleInstance"
+# Local\ — свой экземпляр у каждого пользователя (быстрое переключение, RDP)
+MUTEX_NAME = "Local\\ShepotSingleInstance"
+MB_ICONINFORMATION = 0x40
 
 
 def _log_uncaught() -> None:
@@ -38,9 +41,20 @@ def _log_uncaught() -> None:
 def main() -> int:
     _log_uncaught()
     set_language(Config().get("ui_language"))
-    mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
-    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        print(t("Шёпот уже запущен — смотрите значок в трее."))
+    try:
+        mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
+        already = win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS
+    except Exception as exc:
+        # без мьютекса работаем дальше: лучше два экземпляра, чем ни одного
+        errlog.exception("mutex", exc)
+        mutex, already = None, False
+    if already:
+        # в оконной сборке print уходит в никуда — говорим окном
+        message = t("Шёпот уже запущен — смотрите значок в трее.")
+        try:
+            ctypes.windll.user32.MessageBoxW(None, message, t(APP_TITLE), MB_ICONINFORMATION)
+        except Exception:
+            print(message)
         return 0
 
     app = QApplication(sys.argv)

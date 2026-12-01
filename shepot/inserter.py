@@ -20,6 +20,7 @@ import time
 import win32clipboard
 import win32con
 
+from . import hotkeys
 from .i18n import t
 
 _u32 = ctypes.windll.user32
@@ -106,10 +107,11 @@ _k32.GlobalFree.argtypes = [ctypes.c_void_p]
 
 GMEM_MOVEABLE = 0x0002
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
+MAX_FALLBACK_BYTES = 32 * 1024 * 1024      # запасной снимок «всё, что есть» — меньше
 
-# форматы-дескрипторы (не память): bitmap, metafile, palette, owner-display;
-# CF_DIB/CF_DIBV5 их покрывают, Windows достроит остальное сама
-_HANDLE_FORMATS = {2, 3, 9, 14, 0x80}
+# форматы-дескрипторы (не память): bitmap, metafile, palette, owner-display,
+# CF_DSPBITMAP/CF_DSPMETAFILEPICT/CF_DSPENHMETAFILE; CF_DIB их покрывает
+_HANDLE_FORMATS = {2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E}
 
 
 # Сохраняем только то, что нужно человеку обратно: текст, картинку, файлы, HTML/RTF.
@@ -130,6 +132,15 @@ def _is_copyable(fmt: int) -> bool:
         return win32clipboard.GetClipboardFormatName(fmt) in _KEEP_NAMED
     except Exception:
         return False
+
+
+def _is_memory_format(fmt: int) -> bool:
+    """Формат хранится как HGLOBAL — его можно скопировать байтами."""
+    if fmt in _HANDLE_FORMATS:
+        return False
+    if 0x0200 <= fmt <= 0x03FF:
+        return False                          # CF_PRIVATE* и CF_GDIOBJ*: дескрипторы неизвестного типа
+    return True
 
 
 def _read_format_bytes(fmt: int) -> bytes | None:
@@ -186,12 +197,48 @@ def get_clipboard_snapshot() -> list[tuple[int, bytes]] | None:
                 continue
             total += len(data)
             result.append((fmt, data))
+        if not result and win32clipboard.CountClipboardFormats():
+            # знакомых форматов нет (чужая программа, свой формат), но буфер не пуст:
+            # берём всё, что лежит в памяти, лишь бы не потерять
+            result = _read_all_memory_formats()
+            if not result:
+                _log("снимок буфера пуст: форматы не сохранить, после вставки он не вернётся")
         return result or None
 
     try:
         return _clipboard_retry(_read)
-    except Exception:
+    except Exception as exc:
+        _log(f"снимок буфера не удался: {exc!r}")
         return None
+
+
+def _read_all_memory_formats() -> list[tuple[int, bytes]]:
+    result: list[tuple[int, bytes]] = []
+    total = 0
+    fmt = 0
+    while True:
+        fmt = win32clipboard.EnumClipboardFormats(fmt)
+        if not fmt:
+            break
+        if not _is_memory_format(fmt):
+            continue
+        try:
+            data = _read_format_bytes(fmt)
+        except Exception:
+            data = None
+        if data is None or total + len(data) > MAX_FALLBACK_BYTES:
+            continue
+        total += len(data)
+        result.append((fmt, data))
+    return result
+
+
+def _log(message: str) -> None:
+    try:
+        from . import errlog
+        errlog.record("clipboard", message)
+    except Exception:
+        pass
 
 
 def restore_clipboard_snapshot(snapshot: list[tuple[int, bytes]]) -> None:
@@ -248,7 +295,8 @@ def _send(events: list[_Input]) -> None:
     if not events:
         return
     array = (_Input * len(events))(*events)
-    sent = _u32.SendInput(len(events), ctypes.byref(array), ctypes.sizeof(_Input))
+    with hotkeys.own_input():                     # горячие клавиши не примут это за человека
+        sent = _u32.SendInput(len(events), ctypes.byref(array), ctypes.sizeof(_Input))
     if sent != len(events):
         # окно администратора (UIPI) или заблокированный ввод: нажатия не дошли
         raise OSError(f"SendInput: отправлено {sent} из {len(events)} событий")
@@ -348,20 +396,158 @@ def _blocked_by_uipi() -> bool:
         return False
 
 
-def _restore_clipboard_later(previous, delay: float) -> None:
-    """Возвращает прежний буфер (снимок всех форматов) в фоне, не блокируя интерфейс."""
+# --------------------------------------------- возврат буфера: один на процесс
+#
+# Снимок, запись и возврат идут под одним замком. Отложенный возврат помнит номер
+# версии буфера сразу после нашей записи: если номер другой, человек успел
+# скопировать своё — тогда прежнее содержимое не возвращаем, чтобы не затереть.
+# Новая вставка или grab отменяют ждущий возврат и забирают его снимок себе:
+# в буфере сейчас наш текст, а исходный буфер человека — в этом снимке.
 
-    def task() -> None:
-        time.sleep(delay)
+clipboard_lock = threading.RLock()
+_u32.GetClipboardSequenceNumber.restype = ctypes.c_uint
+_seq_fn = _u32.GetClipboardSequenceNumber
+
+
+def clipboard_seq() -> int:
+    return int(_seq_fn())
+
+
+class _PendingRestore:
+    def __init__(self, snapshot, seq: int) -> None:
+        self.snapshot = snapshot
+        self.seq = seq
+        self.due = 0.0                            # time.monotonic(), когда вернуть
+        self.timer: threading.Timer | None = None
+
+
+_pending: _PendingRestore | None = None
+
+
+def _write_back(previous) -> None:
+    if isinstance(previous, str):
+        set_clipboard_text(previous)
+    else:
+        restore_clipboard_snapshot(previous)
+
+
+def cancel_pending_restore():
+    """Отменить ждущий возврат. Вызывать под clipboard_lock.
+
+    Возвращает его снимок, если в буфере всё ещё наш текст (иначе None).
+    """
+    pending = _take_pending()
+    return pending.snapshot if pending is not None else None
+
+
+def _take_pending() -> _PendingRestore | None:
+    global _pending
+    pending, _pending = _pending, None
+    if pending is None:
+        return None
+    if pending.timer is not None:
+        pending.timer.cancel()
+    return pending if clipboard_seq() == pending.seq else None
+
+
+def take_snapshot():
+    """Снимок буфера для новой операции. Вызывать под clipboard_lock.
+
+    Если ещё ждёт возврат прошлой вставки, он отменяется: пока в буфере наш
+    текст, исходным содержимым считается снимок той вставки.
+    """
+    return take_snapshot_carrying()[0]
+
+
+def take_snapshot_carrying():
+    """Как take_snapshot, но ещё отдаёт отменённый возврат (или None).
+
+    Операция, которая в итоге не тронула буфер, обязана вернуть его через
+    resume_pending_restore — иначе исходный буфер человека потеряется.
+    """
+    pending = _take_pending()
+    if pending is not None:
+        return pending.snapshot, pending
+    return get_clipboard_snapshot(), None
+
+
+def resume_pending_restore(pending: _PendingRestore | None) -> None:
+    """Снова поставить отменённый возврат на его прежний срок. Под clipboard_lock."""
+    if pending is None:
+        return
+    delay = max(0.0, pending.due - time.monotonic())
+    _restore_clipboard_later(pending.snapshot, delay, pending.seq)
+
+
+def restore_if_unchanged(previous, seq: int) -> bool:
+    """Вернуть прежний буфер, только если после нашей записи его никто не менял."""
+    with clipboard_lock:
+        if clipboard_seq() != seq:
+            return False                      # человек скопировал своё — не трогаем
         try:
-            if isinstance(previous, str):
-                set_clipboard_text(previous)
-            else:
-                restore_clipboard_snapshot(previous)
-        except Exception:
-            pass
+            _write_back(previous)
+        except Exception as exc:
+            _log(f"не удалось вернуть буфер: {exc!r}")
+            return False
+        return True
 
-    threading.Thread(target=task, daemon=True, name="shepot-clipboard").start()
+
+def _finish_restore(pending: _PendingRestore) -> None:
+    global _pending
+    with clipboard_lock:
+        if _pending is not pending:
+            return                            # возврат отменён новой операцией
+        _pending = None
+        restore_if_unchanged(pending.snapshot, pending.seq)
+
+
+def _restore_clipboard_later(previous, delay: float, seq: int) -> None:
+    """Возвращает прежний буфер в фоне (по таймеру), не блокируя интерфейс."""
+    global _pending
+    with clipboard_lock:
+        pending = _PendingRestore(previous, seq)
+        pending.due = time.monotonic() + delay
+        pending.timer = threading.Timer(delay, _finish_restore, args=(pending,))
+        pending.timer.daemon = True
+        pending.timer.name = "shepot-clipboard"
+        _pending = pending
+        pending.timer.start()
+
+
+def flush_pending_restore() -> None:
+    """Сразу выполнить ждущий возврат (например, перед выходом)."""
+    pending = _pending
+    if pending is not None:
+        if pending.timer is not None:
+            pending.timer.cancel()
+        _finish_restore(pending)
+
+
+# Форматы, которые из чужого процесса вернуть нельзя: Excel на вставке такого буфера
+# показывает ошибку и виснет (проверено вживую). Пока они в буфере, короткий текст
+# набираем (SendInput) и буфер не трогаем вовсе — формулы остаются на месте.
+UNRESTORABLE_FORMATS = {"Biff12", "Biff8", "Biff5", "XML Spreadsheet", "Art::GVML ClipFormat"}
+TYPE_INSTEAD_MAX_CHARS = 1500
+
+
+def clipboard_has_unrestorable() -> bool:
+    def _check():
+        fmt = 0
+        while True:
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+            if not fmt:
+                return False
+            if fmt >= 0xC000:
+                try:
+                    if win32clipboard.GetClipboardFormatName(fmt) in UNRESTORABLE_FORMATS:
+                        return True
+                except Exception:
+                    pass
+
+    try:
+        return bool(_clipboard_retry(_check))
+    except Exception:
+        return False
 
 
 def insert(
@@ -378,6 +564,12 @@ def insert(
     if not text:
         return False
 
+    if (method == "paste" and restore_clipboard and len(text) <= TYPE_INSTEAD_MAX_CHARS
+            and clipboard_has_unrestorable()):
+        flush_pending_restore()           # чужой ждущий возврат дописываем до набора
+        if clipboard_has_unrestorable():
+            method = "type"
+
     if method == "type":
         try:
             if _blocked_by_uipi():
@@ -387,25 +579,33 @@ def insert(
             type_text(text)
             return True
         except Exception:
-            set_clipboard_text(text)      # запасной путь: хотя бы в буфер
+            with clipboard_lock:
+                cancel_pending_restore()  # ждущий возврат прошлой вставки больше не нужен
+                set_clipboard_text(text)  # запасной путь: хотя бы в буфер
             return False
 
-    previous = get_clipboard_snapshot() if restore_clipboard else None
-    set_clipboard_text(text)
+    with clipboard_lock:
+        if restore_clipboard:
+            previous = take_snapshot()
+        else:
+            cancel_pending_restore()
+            previous = None
+        set_clipboard_text(text)
+        seq = clipboard_seq()
 
-    if method == "clipboard":             # пользователь вставляет сам
-        return False
+        if method == "clipboard":         # пользователь вставляет сам
+            return False
 
-    if _blocked_by_uipi():
-        return False                      # текст остаётся в буфере, старый не возвращаем
+        if _blocked_by_uipi():
+            return False                  # текст остаётся в буфере, старый не возвращаем
 
-    time.sleep(0.05)
-    try:
-        _release_modifiers()
-        send_paste()
-    except Exception:
-        return False                      # нажатия не дошли — текст остаётся в буфере
+        time.sleep(0.05)
+        try:
+            _release_modifiers()
+            send_paste()
+        except Exception:
+            return False                  # нажатия не дошли — текст остаётся в буфере
 
-    if previous is not None:
-        _restore_clipboard_later(previous, restore_delay)
+        if previous is not None:
+            _restore_clipboard_later(previous, restore_delay, seq)
     return True

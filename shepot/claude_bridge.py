@@ -12,9 +12,11 @@ Claude Code спрашивает в терминале как обычно.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets as pysecrets
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -22,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PySide6.QtCore import QObject, Signal
 
-from . import claude_reply
+from . import claude_reply, errlog
 from .config import CONFIG_DIR
 from .i18n import t
 
@@ -32,15 +34,22 @@ DECISION_WAIT_S = 60.0         # дольше не держим: иначе те
 REPLY_FRESH_S = 30 * 60        # отвечать голосом можно сессии, которая отзывалась не позже этого
 STUCK_S = 600                  # think/wait без событий дольше этого — Stop не пришёл (Esc, закрытое окно)
 REAP_S = 5.0                     # как часто проверять, живы ли процессы сессий
+MAX_BODY = 1024 * 1024         # тело события больше этого не читаем: 413
+
+
+def read_token() -> str | None:
+    """Токен из файла или None, если файла нет. Файл есть, но не читается — OSError."""
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip() or None
+    except FileNotFoundError:
+        return None
 
 
 def token() -> str:
-    try:
-        value = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if value:
-            return value
-    except OSError:
-        pass
+    # Нечитаемый файл (права, блокировка) не перезаписываем молча: OSError уходит наверх
+    value = read_token()
+    if value:
+        return value
     value = pysecrets.token_urlsafe(24)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     TOKEN_FILE.write_text(value, encoding="utf-8")
@@ -56,6 +65,7 @@ class Session:
     started: float = field(default_factory=time.monotonic)
     updated: float = field(default_factory=time.monotonic)
     pid: int = 0                   # процесс claude: в его консоль уходит голосовой ответ
+    wait_agent: str = ""           # чей вопрос о разрешении открыт в терминале: "" — основной агент
 
 
 @dataclass
@@ -65,6 +75,8 @@ class Permission:
     tool: str
     summary: str                   # что именно хочет сделать: команда, файл
     suggestions: list
+    tool_input: dict = field(default_factory=dict)
+    tool_use_id: str = ""
     done: threading.Event = field(default_factory=threading.Event)
     decision: dict | None = None
 
@@ -95,6 +107,22 @@ def session_name(payload: dict) -> str:
     return os.path.basename(cwd)
 
 
+class _Server(ThreadingHTTPServer):
+    """Порт только наш: без SO_REUSEADDR, на Windows — SO_EXCLUSIVEADDRUSE."""
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _same_token(given: str | None, secret: str) -> bool:
+    return hmac.compare_digest((given or "").encode("utf-8"), secret.encode("utf-8"))
+
+
 class Bridge(QObject):
     """Список сессий и очередь разрешений; сигналы приходят в поток интерфейса."""
 
@@ -115,7 +143,14 @@ class Bridge(QObject):
 
     # ---------------------------------------------------------------- сервер
     def start(self, port: int = PORT) -> bool:
-        secret = token()
+        try:
+            secret = token()
+        except OSError as exc:
+            self.error = t("Не читается файл ключа моста {path}: {error}", path=TOKEN_FILE, error=exc)
+            errlog.exception("claude_bridge.token", exc)
+            return False
+        if port == PORT:
+            self._sync_hooks()              # хуки в settings.json смотрят на PORT; на другом порту — не наши
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -123,11 +158,21 @@ class Bridge(QObject):
                 pass
 
             def do_POST(self):
-                if self.headers.get("X-Shepot-Token") != secret or not self.path.startswith("/claude/"):
-                    self.send_response(403)
-                    self.end_headers()
+                if not _same_token(self.headers.get("X-Shepot-Token"), secret) \
+                        or not self.path.startswith("/claude/"):
+                    self._fail(403)
                     return
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._fail(400)
+                    return
+                if length < 0:
+                    self._fail(400)
+                    return
+                if length > MAX_BODY:
+                    self._fail(413)
+                    return
                 try:
                     payload = json.loads(self.rfile.read(length) or b"{}")
                 except ValueError:
@@ -144,12 +189,19 @@ class Bridge(QObject):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _fail(self, code: int) -> None:
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
         try:
-            self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self._server = _Server(("127.0.0.1", port), Handler)
         except OSError as exc:
             self.error = t("Порт {port} занят: {error}", port=port, error=exc)
+            errlog.exception(f"claude_bridge.start:{port}", exc)
             return False
-        self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, daemon=True,
                          name="shepot-claude-bridge").start()
         return True
@@ -157,13 +209,23 @@ class Bridge(QObject):
     def stop(self) -> None:
         if self._server:
             self._server.shutdown()
+            self._server.server_close()
             self._server = None
+
+    @staticmethod
+    def _sync_hooks() -> None:
+        """Хуки наши, но с прежним токеном (файл пересоздали) — тихо переписать токен."""
+        from . import claude_hooks              # здесь: claude_hooks сам импортирует мост
+        try:
+            claude_hooks.refresh_token()
+        except Exception as exc:
+            errlog.exception("claude_bridge.sync_hooks", exc)
 
     # -------------------------------------------------------------- события
     def handle(self, event: str, p: dict, client_port: int = 0) -> dict:
         sid = p.get("session_id") or "?"
         if p.get("agent_id"):
-            return {}                                # субагенты не меняют состояние сессии
+            return self._subagent(event, sid, str(p.get("agent_id")))
         if event == "SessionEnd":
             with self._lock:
                 self.sessions.pop(sid, None)
@@ -191,10 +253,13 @@ class Bridge(QObject):
             self._set(s, "think", t("думает"), restart=True)
             self._close_pending(sid)
         elif event == "PreToolUse":
-            self._set(s, "think", _action(p.get("tool_name", ""), p.get("tool_input")))
+            # из wait выводит PreToolUse следующего инструмента, если карточек этой сессии не осталось:
+            # разрешение уже дали или отказали в терминале (тогда PostToolUse не придёт)
+            if s.state != "wait" or (not s.wait_agent and not self._open_requests(sid)):
+                self._set(s, "think", _action(p.get("tool_name", ""), p.get("tool_input")))
         elif event == "PostToolUse":
-            self._close_pending(sid)                 # инструмент выполнился — вопрос решён
-            if s.state != "think":
+            self._close_matching(sid, p)             # этот инструмент выполнился — его вопрос решён
+            if s.state != "think" and not self._open_requests(sid):
                 self._set(s, "think", s.action)
         elif event == "Notification":
             kind = p.get("notification_type")
@@ -217,12 +282,39 @@ class Bridge(QObject):
             s.started = time.monotonic()
         s.state, s.action = state, action
 
+    def _subagent(self, event: str, sid: str, agent: str = "") -> dict:
+        """Субагенты не меняют состояние сессии, кроме вопроса о разрешении в её терминале."""
+        with self._lock:
+            s = self.sessions.get(sid)
+        if s is None:
+            return {}
+        if event == "PermissionRequest":
+            # Карточку не показываем, но терминал уже спрашивает: голосовой ответ туда нельзя
+            self._set(s, "wait", t("ждёт разрешения в терминале"))
+            s.wait_agent = agent
+        elif (event in ("PostToolUse", "PreToolUse") and s.state == "wait" and s.wait_agent == agent
+              and not self._open_requests(sid)):
+            # тот же субагент пошёл дальше — его вопрос в терминале решён
+            s.wait_agent = ""
+            self._set(s, "think", s.action)
+        else:
+            return {}
+        s.updated = time.monotonic()
+        self.changed.emit()
+        return {}
+
     def _ask_permission(self, s: Session, p: dict) -> dict:
+        s.wait_agent = ""
         if not self.ask_permissions:
-            return {}                                # остров не покажет карточку: не держим терминал
+            # остров не покажет карточку: не держим терминал, но меню разрешения уже открыто
+            self._set(s, "wait", t("ждёт разрешения в терминале"))
+            self.changed.emit()
+            return {}
         tool = p.get("tool_name", "")
-        request = Permission(s.id, s.name, tool, describe(tool, p.get("tool_input")),
-                             p.get("permission_suggestions") or [])
+        data = p.get("tool_input")
+        request = Permission(s.id, s.name, tool, describe(tool, data),
+                             p.get("permission_suggestions") or [],
+                             data if isinstance(data, dict) else {}, str(p.get("tool_use_id") or ""))
         with self._lock:
             self.pending.append(request)
         self._set(s, "wait", t("ждёт разрешения"))
@@ -233,9 +325,10 @@ class Bridge(QObject):
             if request in self.pending:
                 self.pending.remove(request)
         if request.decision is None:
-            self.permissionClosed.emit(request)      # не успели — спросит терминал
+            self.permissionClosed.emit(request)      # не успели — спросит терминал (сессия остаётся в wait)
             return {}
-        self._set(s, "think", s.action)
+        if not self._open_requests(s.id):
+            self._set(s, "think", s.action)
         self.changed.emit()
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                        "decision": request.decision}}
@@ -256,6 +349,23 @@ class Bridge(QObject):
             stale = [r for r in self.pending if r.session_id == sid]
         for request in stale:
             request.done.set()                       # решение без нас: терминал уже ответил
+
+    def _open_requests(self, sid: str) -> list[Permission]:
+        with self._lock:
+            return [r for r in self.pending if r.session_id == sid and not r.done.is_set()]
+
+    def _close_matching(self, sid: str, p: dict) -> None:
+        """PostToolUse закрывает только вопрос о своём инструменте, не все вопросы сессии."""
+        use_id = str(p.get("tool_use_id") or "")
+        tool, data = p.get("tool_name", ""), p.get("tool_input")
+        for request in self._open_requests(sid):
+            if use_id and request.tool_use_id:
+                same = request.tool_use_id == use_id
+            else:
+                same = request.tool == tool and request.tool_input == (data if isinstance(data, dict) else {})
+            if same:
+                request.done.set()                   # решили в терминале
+                return
 
     def reply_target(self) -> Session | None:
         """Кому уйдёт голосовой ответ: сессия, которая ждёт ответа или только что закончила.

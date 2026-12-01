@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import shiboken6
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -247,6 +248,11 @@ class KeyCapture(QPushButton):
         return "+".join(generic + [keys[-1]])
 
 
+# потоки проверки ключа живут без родителя: закрыли окно посреди «Проверить» —
+# поток доработает сам. Ссылка держится здесь, пока Qt не удалит поток.
+_CHECK_THREADS: set = set()
+
+
 class _CheckThread(QThread):
     """Проверка ключа живым запросом — в отдельном потоке, чтобы окно не висло."""
 
@@ -318,11 +324,18 @@ class KeyField(QWidget):
             return
         self.check_button.setEnabled(False)
         self._say(t("Проверяю…"), None)
-        self._thread = _CheckThread(self._checker, key, self)
-        self._thread.done.connect(self._checked)
-        self._thread.start()
+        thread = _CheckThread(self._checker, key)
+        _CHECK_THREADS.add(thread)
+        # слот виджета: Qt доставит в поток интерфейса и сам отключит, если виджет удалён
+        thread.done.connect(self._checked)
+        thread.finished.connect(thread.deleteLater)
+        thread.destroyed.connect(lambda *_: _CHECK_THREADS.discard(thread))
+        self._thread = thread
+        thread.start()
 
     def _checked(self, ok: bool, message: str) -> None:
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.check_button):
+            return                                   # окно уже закрыли — результат некуда показать
         self.check_button.setEnabled(True)
         self._say(message, ok)
 
@@ -399,9 +412,8 @@ class Page(QScrollArea):
         head.addWidget(title_label)
         head.addWidget(ios.label(lead, 10.5, "muted", wrap=True))
         self.body.addLayout(head)
-        outer.addStretch(1)
         outer.addWidget(column, 100)
-        outer.addStretch(1)
+        outer.addStretch(1)                  # колонка прижата влево: полоса прокрутки не сдвигает её между разделами
         self.setWidget(inner)
         self.row_titles: list[str] = []
 
@@ -518,6 +530,7 @@ class SettingsDialog(QDialog):
         self.search = QLineEdit()
         self.search.setPlaceholderText(t("Поиск"))
         self.search.setClearButtonEnabled(True)
+        self.search.setFocusPolicy(Qt.ClickFocus)       # иначе окно открывается с синей рамкой поиска
         self.search.setFixedHeight(36)
         self.search.setStyleSheet(
             f"QLineEdit {{ border: 1.5px solid transparent; border-radius: 10px; background: {th.raised};"
@@ -728,7 +741,7 @@ class SettingsDialog(QDialog):
         self.device = _combo(pairs, saved, 260)
         self._row(page, g, t("Устройство"), self.device)
         self.max_seconds = QSpinBox()
-        self.max_seconds.setRange(5, 900)
+        self.max_seconds.setRange(5, audio.MAX_RECORD_SECONDS)   # OpenAI не берёт файл больше 25 МБ
         self.max_seconds.setSuffix(" " + t("с"))
         self.max_seconds.setValue(int(self.cfg.get("max_seconds")))
         ios.flat(self.max_seconds, 90)
@@ -987,6 +1000,23 @@ class SettingsDialog(QDialog):
             self._closing = True
             self.accept()
 
+    def _key_taken(self, close: bool, message: str) -> bool:
+        """Клавиша ответа или прыжка не годится. True — сохранить, выключив её.
+
+        При закрытии окна даём выбор, иначе окно нельзя было бы закрыть, пока
+        клавишу держит другая программа. При смене языка или темы — только предупреждение.
+        """
+        if not close:
+            QMessageBox.warning(self, t("Шёпот"), message)
+            return False
+        box = QMessageBox(QMessageBox.Warning, t("Шёпот"), message, QMessageBox.NoButton, self)
+        drop = box.addButton(t("Сохранить без этой клавиши"), QMessageBox.AcceptRole)
+        back = box.addButton(t("Вернуться к настройкам"), QMessageBox.RejectRole)
+        box.setDefaultButton(back)
+        box.setEscapeButton(back)
+        box.exec()
+        return box.clickedButton() is drop
+
     def _save(self, close: bool, language: str | None = None, theme: str | None = None) -> bool:
         kind, problem = self._hotkey_problem()
         if kind == "bad":
@@ -997,13 +1027,15 @@ class SettingsDialog(QDialog):
         reply_problem = self._reply_problem()
         if reply_problem:
             self._open("claude")
-            QMessageBox.warning(self, t("Шёпот"), t("Клавиша ответа: {problem}", problem=reply_problem))
-            return False
+            if not self._key_taken(close, t("Клавиша ответа: {problem}", problem=reply_problem)):
+                return False
+            self.claude_reply.setChecked(False)
         jump_problem = self._jump_problem()
         if jump_problem:
             self._open("windows")
-            QMessageBox.warning(self, t("Шёпот"), t("Клавиша прыжка: {problem}", problem=jump_problem))
-            return False
+            if not self._key_taken(close, t("Клавиша прыжка: {problem}", problem=jump_problem)):
+                return False
+            self.jump.setChecked(False)
 
         vocabulary = self.vocabulary.terms()
         self.cfg.update({

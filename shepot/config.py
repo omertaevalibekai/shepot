@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 APP_NAME = "Shepot"
@@ -82,6 +83,71 @@ DEFAULTS: dict = {
 }
 
 
+def atomic_write_text(path: Path, text: str, retries: int = 3, pause: float = 0.1) -> None:
+    """Запись целиком или никак: tmp → flush → fsync → os.replace.
+
+    Обрыв посреди записи оставляет прежний файл, а не обрезанный JSON. На Windows
+    replace бросает PermissionError, пока файл держит антивирус или OneDrive, —
+    повторяем несколько раз. Окончательная неудача — OSError наружу.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(retries):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == retries - 1:
+                    raise
+                time.sleep(pause)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def quarantine(path: Path, where: str, reason: str = "") -> Path | None:
+    """Битый файл не затираем: переименовываем в <имя>.broken-<время> и пишем в журнал."""
+    from . import errlog
+
+    path = Path(path)
+    target = path.with_name(f"{path.name}.broken-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        path.replace(target)
+    except OSError as exc:
+        errlog.record(where, f"битый {path.name} не удалось отложить: {exc}")
+        return None
+    errlog.record(where, f"битый {path.name} отложен в {target.name}: {reason}")
+    return target
+
+
+def load_json(path: Path, where: str):
+    """JSON из файла или None: нет файла, не читается, битый (тогда он отложен в сторону)."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig")     # BOM появляется после правки Блокнотом
+    except UnicodeDecodeError as exc:
+        quarantine(path, where, str(exc))
+        return None
+    except OSError:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        quarantine(path, where, str(exc))
+        return None
+
+
 class Config:
     """Потокобезопасная обёртка над JSON-файлом настроек."""
 
@@ -93,25 +159,26 @@ class Config:
     # ------------------------------------------------------------------ io
     def load(self) -> None:
         with self._lock:
-            if CONFIG_PATH.exists():
-                try:
-                    stored = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
-                    stored = {}
-                # неизвестные ключи отбрасываем, недостающие берём из DEFAULTS
-                for key in DEFAULTS:
-                    if key in stored:
-                        self._data[key] = stored[key]
+            stored = load_json(CONFIG_PATH, "config")
+            if not isinstance(stored, dict):
+                stored = {}
+            # неизвестные ключи отбрасываем, недостающие берём из DEFAULTS
+            for key in DEFAULTS:
+                if key in stored:
+                    self._data[key] = stored[key]
 
-    def save(self) -> None:
+    def save(self) -> bool:
+        """Пишет настройки на диск. False — не вышло (причина в журнале ошибок)."""
         with self._lock:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = CONFIG_PATH.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(CONFIG_PATH)
+            text = json.dumps(self._data, ensure_ascii=False, indent=2)
+            try:
+                atomic_write_text(CONFIG_PATH, text)
+            except OSError as exc:
+                from . import errlog
+
+                errlog.exception("config.save", exc)
+                return False
+            return True
 
     # --------------------------------------------------------------- access
     def get(self, key: str, default=None):

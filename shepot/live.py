@@ -42,6 +42,14 @@ def _has_speech(levels: list[float]) -> bool:
     return sum(1 for level in levels if level >= SPEECH_LEVEL) >= _blocks(MIN_SPEECH_S)
 
 
+def _has_sound(levels: list[float]) -> bool:
+    """В куске есть что-то громче тишины этого микрофона — возможно, тихая речь."""
+    if not levels:
+        return False
+    # порог абсолютный и низкий: лишний запасной путь стоит секунды, выброшенная фраза — текста
+    return sum(1 for level in levels if level >= SILENCE_LEVEL * 1.5) >= _blocks(MIN_SPEECH_S)
+
+
 def silence_level(levels: list[float]) -> float:
     """Порог паузы под этот микрофон: у шумного «тишина» громче, чем у тихого."""
     floor = sorted(levels)[len(levels) // 10]
@@ -133,9 +141,15 @@ class LiveTranscriber:
         self._jobs.put(None)
 
     def _submit(self, frames: list[bytes], levels: list[float]) -> None:
-        if frames and _has_speech(levels):
+        if not frames:
+            return
+        if _has_speech(levels):
             self._sent += 1
             self._jobs.put(encode_wav(frames))
+        elif _has_sound(levels):
+            # тихая речь (шёпот) не дотянула до порога: выбрасывать кусок нельзя —
+            # пусть запись распознаётся целиком запасным путём
+            self._failed = True
 
     def _run(self) -> None:
         while True:

@@ -39,6 +39,19 @@ DEFAULT_SKIP_APPS = (
 )
 
 
+# Без выделения Ctrl+C здесь копирует ячейку или всю строку — получилась бы ложная
+# панель правки. Выделение берём только через UI Automation.
+NO_CTRL_C_APPS = ("excel.exe", "sublime_text.exe", "notepad++.exe")
+
+
+def ctrl_c_allowed(app: str, skip_apps=DEFAULT_SKIP_APPS) -> bool:
+    """Можно ли слать пробный Ctrl+C в это окно."""
+    app = (app or "").lower()
+    if not app or app in UIA_APPS or app in NO_CTRL_C_APPS:
+        return False
+    return app not in {name.lower() for name in skip_apps}
+
+
 last: dict = {}     # как прошла последняя попытка grab — для журнала, без самого текста
 
 
@@ -81,6 +94,31 @@ def focus_window(hwnd: int, timeout: float = 0.5) -> bool:
         time.sleep(0.01)
     time.sleep(0.06)                               # окну нужно мгновение, чтобы вернуть каретку
     return True
+
+
+def force_foreground(hwnd: int) -> bool:
+    """Вторая попытка вывести наше окно вперёд, если activateWindow не сработал.
+
+    Поток окна на время присоединяется к потоку текущего активного окна
+    (AttachThreadInput) — тогда Windows разрешает SetForegroundWindow. Приём
+    с нажатием ALT не используем: он открывает «Быстрые настройки» Windows.
+    """
+    if not hwnd:
+        return False
+    current = _u32.GetForegroundWindow()
+    if current == hwnd:
+        return True
+    mine = _k32.GetCurrentThreadId()
+    theirs = _u32.GetWindowThreadProcessId(current, None) if current else 0
+    attached = bool(theirs and theirs != mine and _u32.AttachThreadInput(mine, theirs, True))
+    try:
+        _u32.BringWindowToTop(hwnd)
+        _u32.SetForegroundWindow(hwnd)
+        _u32.SetFocus(hwnd)
+    finally:
+        if attached:
+            _u32.AttachThreadInput(mine, theirs, False)
+    return _u32.GetForegroundWindow() == hwnd
 
 
 def foreground_app() -> str:
@@ -132,7 +170,7 @@ def grab(skip_apps=DEFAULT_SKIP_APPS, wait_keys: float = 0.6, wait_copy: float =
         last["way"] = "uia-terminal"
         last["chars"] = len(text) if text is not None else None
         return text if text and text.strip() else None
-    if not app or app in {name.lower() for name in skip_apps}:
+    if not ctrl_c_allowed(app, skip_apps) and app not in NO_CTRL_C_APPS:
         last["way"] = "skipped"
         return None
 
@@ -142,6 +180,9 @@ def grab(skip_apps=DEFAULT_SKIP_APPS, wait_keys: float = 0.6, wait_copy: float =
     last["way"], last["chars"] = "uia", len(text) if text is not None else None
     if text and text.strip():
         return text
+    if app in NO_CTRL_C_APPS:
+        last["way"] = "uia-only"
+        return None
 
     last["way"] = "ctrl+c"
     held = _wait_modifiers_released(wait_keys)
@@ -150,14 +191,33 @@ def grab(skip_apps=DEFAULT_SKIP_APPS, wait_keys: float = 0.6, wait_copy: float =
         # Ctrl+C превратился бы в другое сочетание — не рискуем
         return None
 
-    previous = inserter.get_clipboard_snapshot()      # все форматы, не только текст
+    with inserter.clipboard_lock:          # снимок, Ctrl+C и возврат — без чужих вставок между ними
+        return _copy_selection(held, wait_copy, before_send)
+
+
+def _copy_selection(held: set[int], wait_copy: float, before_send) -> str | None:
+    # Снимок забирает и ждущий возврат прошлой вставки (в буфере ещё наш текст).
+    # Если выделения не оказалось, буфер мы не тронули — возврат ставим обратно,
+    # иначе исходный буфер человека пропадёт.
+    previous, carried = inserter.take_snapshot_carrying()   # все форматы, не только текст
+    copied_any = False
+    try:
+        text, copied_any = _probe_copy(held, wait_copy, before_send, previous)
+        return text
+    finally:
+        if not copied_any:
+            inserter.resume_pending_restore(carried)
+
+
+def _probe_copy(held: set[int], wait_copy: float, before_send, previous) -> tuple[str | None, bool]:
+    """Ctrl+C и чтение буфера: (текст или None, сменился ли буфер)."""
     before = _u32.GetClipboardSequenceNumber()
 
     if VK_CONTROL in held:
         # Ctrl держит сам человек (удержание правого Ctrl и т. п.). Синтетический
         # «Ctrl отпущен» сбил бы определение отпускания, поэтому шлём только C.
         if not _down(VK_CONTROL):
-            return None                     # отпустил прямо сейчас — одиночная «c» напечаталась бы в окно
+            return None, False              # отпустил прямо сейчас — одиночная «c» напечаталась бы в окно
         events = [inserter._vk_event(VK_C, False), inserter._vk_event(VK_C, True)]
     else:
         events = [inserter._vk_event(VK_CONTROL, False), inserter._vk_event(VK_C, False),
@@ -167,24 +227,32 @@ def grab(skip_apps=DEFAULT_SKIP_APPS, wait_keys: float = 0.6, wait_copy: float =
     try:
         inserter._send(events)
     except OSError:
-        return None                         # нажатия не дошли (окно администратора)
+        return None, False                  # нажатия не дошли (окно администратора)
 
     deadline = time.monotonic() + wait_copy
     while _u32.GetClipboardSequenceNumber() == before:
         if time.monotonic() >= deadline:
-            return None                     # окно ничего не скопировало: выделения нет
+            break
         time.sleep(0.01)
+    if _u32.GetClipboardSequenceNumber() == before:
+        return None, False                  # окно ничего не скопировало: выделения нет
+    # номер сменился (возможно, в самый последний момент): читаем и возвращаем снимок
     time.sleep(0.02)                        # даём окну дописать все форматы
-    text = inserter.get_clipboard_text()
+    copied = _u32.GetClipboardSequenceNumber()
+    try:
+        text = inserter.get_clipboard_text()
+    except Exception:
+        text = None
 
-    if previous is not None:
+    # возвращаем снимок, только если за время чтения буфер никто не сменил
+    if previous is not None and _u32.GetClipboardSequenceNumber() == copied:
         try:
             inserter.restore_clipboard_snapshot(previous)
         except Exception:
             pass
     if not text or not text.strip():
-        return None
-    return text
+        return None, True
+    return text, True
 
 
 def is_terminal(app: str) -> bool:

@@ -32,6 +32,7 @@ READ_DELAY_MS = 120
 # запасной опрос на случай, если уведомление не дошло
 POLL_MS = 1200
 PENDING_POLL_MS = 250                 # картинка ждёт терминала: ловим переключение быстрее
+PRUNE_EVERY_S = 3600                  # приложение живёт неделями: чистим папку не реже раза в час
 
 CF_HDROP = 15
 
@@ -95,6 +96,7 @@ class Watcher(QObject):
         self._enabled = False
         self._seen = _sequence()
         self._pending: int | None = None    # номер буфера с картинкой, ждущей терминала
+        self._pruned_at: float | None = None  # time.monotonic() последней чистки
 
         self._clipboard = QApplication.clipboard()
 
@@ -123,7 +125,7 @@ class Watcher(QObject):
             self._seen = _sequence()
             self._clipboard.dataChanged.connect(self._on_change)
             self._poll_timer.start()
-            prune(self._folder(), int(self.cfg.get("clipshot_keep_days") or 0))
+            self._maybe_prune(force=True)
         else:
             try:
                 self._clipboard.dataChanged.disconnect(self._on_change)
@@ -178,9 +180,21 @@ class Watcher(QObject):
             return
         if path is None:
             return
+        if image_file is None:
+            self._maybe_prune()               # новый снимок лёг в папку — заодно убрать старые
         text = self._publish(path)
         self._seen = _sequence()      # своя же запись — не повод срабатывать
         self.captured.emit(text)
+
+    def _maybe_prune(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._pruned_at is not None and now - self._pruned_at < PRUNE_EVERY_S:
+            return
+        self._pruned_at = now
+        try:
+            prune(self._folder(), int(self.cfg.get("clipshot_keep_days") or 0))
+        except (OSError, TypeError, ValueError):
+            pass
 
     def _grab(self) -> Path | None:
         image = self._clipboard.image()

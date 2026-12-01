@@ -15,7 +15,8 @@ import json
 import threading
 from datetime import date, datetime, timedelta
 
-from .config import CONFIG_DIR
+from . import errlog
+from .config import CONFIG_DIR, atomic_write_text, load_json
 from .i18n import t
 
 STATS_PATH = CONFIG_DIR / "stats.json"
@@ -37,31 +38,29 @@ class Stats:
         self._path = path
         self._lock = threading.Lock()
         self._data = {"days": {}, "apps": {}}
-        if path.exists():
-            self._load()
-        elif history_items:
+        loaded = path.exists() and self._load()
+        if not loaded and path.exists():
+            return                                  # не прочитался (OneDrive, антивирус) — файл не трогаем
+        if not loaded and history_items:            # нет файла или битый (он уже отложен в .broken-*)
             self._seed(history_items)
             self._save()
 
     # ----------------------------------------------------------- хранение
-    def _load(self) -> None:
-        try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if isinstance(data, dict):
-            self._data["days"] = dict(data.get("days") or {})
-            self._data["apps"] = dict(data.get("apps") or {})
+    def _load(self) -> bool:
+        data = load_json(self._path, "stats")
+        if not isinstance(data, dict):
+            return False
+        self._data["days"] = dict(data.get("days") or {})
+        self._data["apps"] = dict(data.get("apps") or {})
+        return True
 
     def _save(self) -> None:
         cutoff = (date.today() - timedelta(days=KEEP_DAYS)).isoformat()
         self._data["days"] = {d: v for d, v in self._data["days"].items() if d >= cutoff}
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(self._data, ensure_ascii=False, indent=1),
-                                  encoding="utf-8")
-        except OSError:
-            pass
+            atomic_write_text(self._path, json.dumps(self._data, ensure_ascii=False, indent=1))
+        except OSError as exc:
+            errlog.exception("stats.save", exc)
 
     def _seed(self, items: list[dict]) -> None:
         for item in items:
