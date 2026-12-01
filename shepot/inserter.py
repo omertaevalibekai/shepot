@@ -523,6 +523,33 @@ def flush_pending_restore() -> None:
         _finish_restore(pending)
 
 
+# Форматы, которые из чужого процесса вернуть нельзя: Excel на вставке такого буфера
+# показывает ошибку и виснет (проверено вживую). Пока они в буфере, короткий текст
+# набираем (SendInput) и буфер не трогаем вовсе — формулы остаются на месте.
+UNRESTORABLE_FORMATS = {"Biff12", "Biff8", "Biff5", "XML Spreadsheet", "Art::GVML ClipFormat"}
+TYPE_INSTEAD_MAX_CHARS = 1500
+
+
+def clipboard_has_unrestorable() -> bool:
+    def _check():
+        fmt = 0
+        while True:
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+            if not fmt:
+                return False
+            if fmt >= 0xC000:
+                try:
+                    if win32clipboard.GetClipboardFormatName(fmt) in UNRESTORABLE_FORMATS:
+                        return True
+                except Exception:
+                    pass
+
+    try:
+        return bool(_clipboard_retry(_check))
+    except Exception:
+        return False
+
+
 def insert(
     text: str,
     method: str = "paste",
@@ -536,6 +563,12 @@ def insert(
     """
     if not text:
         return False
+
+    if (method == "paste" and restore_clipboard and len(text) <= TYPE_INSTEAD_MAX_CHARS
+            and clipboard_has_unrestorable()):
+        flush_pending_restore()           # чужой ждущий возврат дописываем до набора
+        if clipboard_has_unrestorable():
+            method = "type"
 
     if method == "type":
         try:
