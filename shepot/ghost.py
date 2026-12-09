@@ -484,7 +484,7 @@ class Ghost(QObject):
 
     def _sync_chip(self) -> None:
         count = len(self._ghosts)
-        dictating = self.hud is not None and self.hud.isVisible()
+        dictating = self.hud is not None and self.hud.active
         if not count or dictating:
             self.chip.hide()
             return

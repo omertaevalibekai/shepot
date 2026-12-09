@@ -222,7 +222,7 @@ class ClaudeIsland(QWidget):
             return
         if self.view == "done" and time.monotonic() - self._done[2] > DONE_S:
             self._go(self._resting_view() if self._resting_view() != "list" else "compact")
-        dictating = self.hud.isVisible()
+        dictating = self.hud.active             # ушко в покое — не диктовка
         wanted = self.view != "hidden" and not (dictating and self.view in ("compact", "list", "done"))
         if wanted and not self.isVisible():
             self._w, self._h = hud.DOT_W, hud.CAPSULE_H

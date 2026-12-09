@@ -142,6 +142,8 @@ class Controller(QObject):
         self.history = History(int(self.cfg.get("history_limit")))
         self.stats = stats.Stats(history_items=self.history.items())
         self.hud = Hud()
+        self.hud.keep_ear = bool(self.cfg.get("hud"))
+        QTimer.singleShot(0, self.hud.rest)        # остров прилип к краю — ушко видно сразу
         self.recorder = audio.Recorder(
             on_level=self.levelChanged.emit,
             on_auto_stop=self.requestFinish.emit,
@@ -1148,6 +1150,8 @@ class Controller(QObject):
         self.ghost.set_enabled(bool(self.cfg.get("ghost")))
         self.updates.set_enabled(bool(self.cfg.get("check_updates")))
         self._sync_claude_island()
+        self.hud.keep_ear = bool(self.cfg.get("hud"))
+        self.hud.rest()
         self._update_tooltip()
 
     def _sync_claude_island(self) -> None:
@@ -1190,7 +1194,7 @@ class Controller(QObject):
         self.claude_bridge.stop()
         self.recorder.close()
         inserter.flush_pending_restore()       # вышли сразу после вставки — вернуть человеку его буфер
-        self.hud.hide_now()
+        self.hud.hide_now(completely=True)
         self.tray.hide()
         self.app.quit()
 

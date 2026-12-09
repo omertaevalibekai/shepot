@@ -3,22 +3,28 @@
 Чёрная капсула вырастает из точки на пружине, пока идёт запись — слева лампа
 и таймер, справа волна; при обработке и готовности сжимается под надпись.
 Капсулу можно перетащить левой кнопкой (island_place.py), фокус она не берёт.
+
+Брошенная к левому или правому краю, капсула прилипает и сворачивается в ушко
+12×60: оно видно и между диктовками, а цветом полоски показывает состояние
+(синяя — готов, оранжевая дышит голосом — запись, бегущий огонёк — обработка,
+зелёная — готово). Наведи мышь — выезжает полная капсула; ошибка выезжает сама.
 """
 
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from collections import deque
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
+    QColor, QCursor, QFont, QFontMetricsF, QPainter, QPainterPath,
     QPen, QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
-from .island_place import PLACE, Dragger, no_activate
+from .island_place import EAR_H, PLACE, Dragger, no_activate
 from .i18n import t
 
 BARS = 16
@@ -42,6 +48,7 @@ COLORS = {
     "error": QColor(255, 69, 58),
 }
 LABELS = {
+    "idle": "Шёпот готов",
     "processing": "Обрабатываю",
     "done": "Готово",
     "error": "Ошибка",
@@ -49,6 +56,10 @@ LABELS = {
 LISTENING_W = 250.0
 REPLY_COLOR = QColor(165, 139, 255)   # как «ждёт ответа» в острове Claude Code
 RECORDING = ("listening",)
+IDLE_COLOR = QColor(76, 155, 255)
+EAR_W = 12.0
+EAR_R = 8.0
+FOLD_STIFFNESS, FOLD_DAMPING = 260.0, 26.0
 
 
 def _animations_enabled() -> bool:
@@ -77,7 +88,13 @@ class Hud(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
         self.resize(WIDTH, HEIGHT)
-        self.drag = Dragger(self, self._capsule_rect, self._place_center)
+        self.drag = Dragger(self, self._capsule_rect, self._place_center, dockable=True)
+        self.keep_ear = True         # прилипший остров виден и между диктовками (выключен «hud» — нет)
+        self._dock: str | None = None        # "left" | "right": остров ушком у края
+        self._pending_dock: str | None = None
+        self._fold = 1.0             # 1 — полная капсула, 0 — ушко
+        self._fold_v = 0.0
+        self._hover = False
 
         self._font = QFont("Segoe UI")
         self._font.setPointSizeF(10.5)
@@ -133,6 +150,7 @@ class Hud(QWidget):
         self._hide_timer.stop()
         if appearing:
             self._width, self._velocity = (from_width or DOT_W), 0.0
+            self._fold, self._fold_v = 0.0, 0.0
             self._shown_at = now - (FADE_IN_S if from_width else 0.0)
             if not self.drag.busy:
                 self._reposition()
@@ -146,8 +164,28 @@ class Hud(QWidget):
             self._hide_timer.start(int(hide_after * 1000))
         self.update()
 
+    @property
+    def active(self) -> bool:
+        """Идёт диктовка или показан итог; ушко в покое не в счёт."""
+        return self.isVisible() and not self._leaving_at and self._state != "idle"
+
+    def rest(self) -> None:
+        """Показать ушко в покое, если остров прилип к краю; иначе спрятать покой."""
+        docked = PLACE.dock() is not None
+        if self.active or self.drag.busy:
+            return
+        if docked and self.keep_ear:
+            self.show_state("idle")
+        elif self.isVisible() and self._state == "idle":
+            self._finish_hide()
+
     def capsule_anchor(self) -> QPoint:
-        """Середина нижнего края капсулы на экране — сюда же встаёт панель правки."""
+        """Середина нижнего края капсулы на экране — сюда же встаёт панель правки.
+
+        У ушка — точка внутри экрана (PLACE.center), чтобы панели не уходили за край."""
+        if PLACE.dock() is not None and not self.drag.busy:
+            center = PLACE.center()
+            return QPoint(int(round(center.x())), int(round(center.y() + CAPSULE_H / 2)))
         if not self.isVisible():
             self._reposition()
         return QPoint(self.x() + WIDTH // 2, self.y() + PAD + int(CAPSULE_H))
@@ -162,9 +200,11 @@ class Hud(QWidget):
     def set_level(self, level: float) -> None:
         self._level = max(0.0, min(1.0, float(level)))
 
-    def hide_now(self) -> None:
-        """Убрать остров: он сжимается в точку и гаснет за доли секунды."""
+    def hide_now(self, completely: bool = False) -> None:
+        """Убрать остров: он сжимается в точку и гаснет; прилипший — уходит в ушко."""
         self._hide_timer.stop()
+        if completely:
+            self.keep_ear = False
         if self.isVisible():
             self._leave()
 
@@ -172,6 +212,10 @@ class Hud(QWidget):
     def _leave(self) -> None:
         if self.drag.dragging:
             self._hide_timer.start(400)            # держат в руке — уберём, когда отпустят
+            return
+        if (self._dock or self._pending_dock) and self.keep_ear:
+            self._state, self._message, self._hint = "idle", "", ""   # не исчезаем: обратно в ушко
+            self._wake()
             return
         if not self._motion:
             self._finish_hide()
@@ -184,8 +228,23 @@ class Hud(QWidget):
         self._leaving_at = 0.0
         self.hide()
 
+    def _wake(self) -> None:
+        if not self._anim.isActive():
+            self._last_tick = time.monotonic()
+            self._anim.start()
+        self.update()
+
+    def _target_fold(self) -> float:
+        if not self._dock or self._leaving_at:
+            return 1.0 if not self._dock else 0.0
+        if self._hover or self.drag.dragging or self._state == "error":
+            return 1.0
+        return 0.0
+
     def _target_width(self) -> float:
         if self._leaving_at:
+            return DOT_W
+        if self._state == "idle" and not self._dock:
             return DOT_W
         if self._state in RECORDING:
             if self._message:                          # «→ сессия»: ответ Claude Code голосом
@@ -206,6 +265,18 @@ class Hud(QWidget):
         self._last_tick = now
 
         self.drag.tick(dt)
+        if self._pending_dock and not self.drag.busy:
+            self._dock, self._pending_dock = self._pending_dock, None   # доехал к краю — сворачиваемся
+            self._reposition()
+        if self._dock:
+            self._hover = self._hovered()
+        fold_target = self._target_fold()
+        if self._motion:
+            accel = FOLD_STIFFNESS * (fold_target - self._fold) - FOLD_DAMPING * self._fold_v
+            self._fold_v += accel * dt
+            self._fold = max(-0.05, min(1.1, self._fold + self._fold_v * dt))
+        else:
+            self._fold, self._fold_v = fold_target, 0.0
         target = self._target_width()
         if self._motion:
             accel = STIFFNESS * (target - self._width) - DAMPING * self._velocity
@@ -223,17 +294,60 @@ class Hud(QWidget):
         if self._leaving_at and now - self._leaving_at >= FADE_OUT_S:
             self._finish_hide()
             return
+        if (self._state == "idle" and not self._dock and not self._pending_dock
+                and not self.drag.busy and not self._leaving_at):
+            self._leave()                          # унесли ушко от края — покой больше не показываем
         self.update()
+        settled = (abs(self._fold - fold_target) < 0.01 and abs(self._fold_v) < 0.05
+                   and abs(self._width - target) < 0.5 and abs(self._velocity) < 1.0)
+        if self._state == "idle" and self._dock and settled and not self._hover and not self.drag.busy:
+            self._anim.stop()                      # ушко в покое кадров не тратит; разбудит наведение
+
+    def _hovered(self) -> bool:
+        local = QPointF(self.mapFromGlobal(QCursor.pos()))
+        return self._capsule_rect().adjusted(-6, -6, 6, 6).contains(local)
 
     def _reposition(self) -> None:
-        self._place_center(PLACE.center())
+        docked = PLACE.dock()
+        self._dock = docked[0] if docked else None
+        if docked:
+            edge, y, area = docked
+            x = area.x() if edge == "left" else area.x() + area.width() - WIDTH
+            self.move(int(x), int(round(y - HEIGHT / 2)))
+        else:
+            self._place_center(PLACE.center())
+
+    def _undock(self) -> None:
+        """Ушко потянули от края: снова обычная капсула под курсором."""
+        if not self._dock:
+            return
+        self._dock = None
+        self._fold, self._fold_v = 1.0, 0.0
+        self._wake()
 
     def _place_center(self, center: QPointF) -> None:
         self.move(int(round(center.x() - WIDTH / 2)), int(round(center.y() - CAPSULE_H / 2 - PAD)))
 
     def _capsule_rect(self) -> QRectF:
+        """Видимая часть капсулы (у ушка — без ушедшего за край скругления)."""
         width = max(DOT_W, min(MAX_W, self._width))
-        return QRectF((WIDTH - width) / 2, PAD, width, CAPSULE_H)
+        if not self._dock:
+            return QRectF((WIDTH - width) / 2, PAD, width, CAPSULE_H)
+        f = max(0.0, min(1.0, self._fold))
+        w = EAR_W + (width - EAR_W) * f
+        h = EAR_H + (CAPSULE_H - EAR_H) * f
+        x = 0.0 if self._dock == "left" else WIDTH - w
+        return QRectF(x, (HEIGHT - h) / 2, w, h)
+
+    def _shape_rect(self, rect: QRectF) -> tuple[QRectF, float]:
+        """Контур для рисования: у ушка скругление со стороны края уходит за экран."""
+        if not self._dock:
+            return rect, CAPSULE_H / 2
+        f = max(0.0, min(1.0, self._fold))
+        radius = EAR_R + (CAPSULE_H / 2 - EAR_R) * f
+        if self._dock == "left":
+            return rect.adjusted(-radius, 0, 0, 0), radius
+        return rect.adjusted(0, 0, radius, 0), radius
 
     # ------------------------------------------------------------ мышь
     def showEvent(self, event) -> None:
@@ -244,13 +358,28 @@ class Hud(QWidget):
         self.drag.press(event)
 
     def mouseMoveEvent(self, event) -> None:
+        if self._dock and not self._anim.isActive():
+            self._wake()
         self.drag.move(event)
+        if self.drag.dragging and self._dock:
+            self._undock()
+            self._place_center(self.drag._pos)
 
     def mouseReleaseEvent(self, event) -> None:
-        self.drag.release(event)
+        if self.drag.release(event):
+            self._pending_dock = self.drag.edge
+            self._wake()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        self.drag.double_click(event)
+        if self.drag.double_click(event):
+            self._dock = self._pending_dock = None
+            self._fold, self._fold_v = 1.0, 0.0
+            self._wake()
+
+    def enterEvent(self, event) -> None:
+        if self._dock:
+            self._wake()
+        super().enterEvent(event)
 
     def _opacity(self, now: float) -> float:
         if not self._motion:
@@ -267,23 +396,32 @@ class Hud(QWidget):
         painter.setOpacity(self._opacity(now))
 
         rect = self._capsule_rect()
+        shape, radius = self._shape_rect(rect)
         width = rect.width()
-        radius = CAPSULE_H / 2
 
         # мягкая тень: несколько расширяющихся контуров с малой прозрачностью;
         # в руке — тень глубже, остров «приподнят»
         painter.setPen(Qt.NoPen)
         for step in range(9 if self.drag.dragging else 6, 0, -1):
             shadow = QPainterPath()
-            shadow.addRoundedRect(rect.adjusted(-step, -step + 3, step, step + 3),
+            shadow.addRoundedRect(shape.adjusted(-step, -step + 3, step, step + 3),
                                   radius + step, radius + step)
             painter.fillPath(shadow, QColor(0, 0, 0, 9))
 
         capsule = QPainterPath()
-        capsule.addRoundedRect(rect, radius, radius)
+        capsule.addRoundedRect(shape, radius, radius)
         painter.fillPath(capsule, QColor(0, 0, 0))
         painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
         painter.drawPath(capsule)
+
+        if self._dock and self._fold < 0.5:
+            painter.save()
+            painter.setOpacity(painter.opacity() * (1.0 - max(0.0, self._fold) * 2))
+            painter.setClipPath(capsule)
+            self._draw_ear(painter, rect, now)
+            painter.restore()
+            if self._fold < 0.3:
+                return
 
         # содержимое проявляется, когда капсула почти доросла
         target = self._target_width()
@@ -346,7 +484,11 @@ class Hud(QWidget):
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
 
-        if self._state == "processing":
+        if self._state == "idle":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(IDLE_COLOR)
+            painter.drawEllipse(mark, 4.4, 4.4)
+        elif self._state == "processing":
             start = (now * 2400) % 5760 if self._motion else 0   # 1/16 градуса
             painter.drawArc(QRectF(mark.x() - 7, mark.y() - 7, 14, 14), -int(start), -4000)
         elif self._state == "done":
@@ -373,6 +515,35 @@ class Hud(QWidget):
             painter.setPen(QColor(255, 255, 255, 128))
             hint_rect = text_rect.adjusted(metrics.horizontalAdvance(label) + 10, 0, 0, 0)
             painter.drawText(hint_rect, Qt.AlignVCenter | Qt.AlignLeft, self._hint)
+
+
+    def _draw_ear(self, painter: QPainter, rect: QRectF, now: float) -> None:
+        """Полоска в ушке: цвет и движение — состояние диктовки."""
+        cx, cy = rect.center().x(), rect.center().y()
+        painter.setPen(Qt.NoPen)
+        state = self._state
+        if state == "listening":
+            accent = COLORS["listening"]
+            level = max(self._levels[-1] if self._levels else 0.0, self._level * 0.6)
+            height = 12.0 + level * 34.0
+            glow = QRadialGradient(QPointF(cx, cy), 16)
+            glow.setColorAt(0, QColor(accent.red(), accent.green(), accent.blue(), 110))
+            glow.setColorAt(1, QColor(accent.red(), accent.green(), accent.blue(), 0))
+            painter.setBrush(glow)
+            painter.drawEllipse(QPointF(cx, cy), 16, 16)
+            painter.setBrush(accent)
+            painter.drawRoundedRect(QRectF(cx - 1.8, cy - height / 2, 3.6, height), 1.8, 1.8)
+        elif state == "processing":
+            offset = math.sin(now * 5.0) * 15.0 if self._motion else 0.0
+            painter.setBrush(QColor(IDLE_COLOR.red(), IDLE_COLOR.green(), IDLE_COLOR.blue(), 60))
+            painter.drawRoundedRect(QRectF(cx - 1.5, cy - 22, 3, 44), 1.5, 1.5)
+            painter.setBrush(IDLE_COLOR)
+            painter.drawRoundedRect(QRectF(cx - 2, cy + offset - 6, 4, 12), 2, 2)
+        else:
+            color = {"done": COLORS["done"], "error": COLORS["error"]}.get(state, IDLE_COLOR)
+            height = 22.0 if state == "idle" else 36.0
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 170 if state == "idle" else 255))
+            painter.drawRoundedRect(QRectF(cx - 1.5, cy - height / 2, 3, height), 1.5, 1.5)
 
 
 def _bang_pen() -> QPen:

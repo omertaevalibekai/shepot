@@ -7,8 +7,12 @@
   экрана примагничивается к центру.
 
 Магниты: низ по центру (место по умолчанию), верх по центру и четыре угла.
-Положение помнится для каждого монитора в долях его рабочей области.
+Положение помнится для каждого монитора в долях его рабочей области, а сам
+монитор — отдельно: остров не прыгает за курсором на другой экран.
 Двойной щелчок по острову возвращает его вниз по центру.
+
+Ушко: остров диктовки, брошенный к левому или правому краю, прилипает к нему
+и сворачивается в узкую полоску 12×60 (hud.py). Запоминаются край и высота.
 
 У верхней половины экрана панели (правка, карточки Claude) раскрываются вниз.
 """
@@ -27,7 +31,10 @@ TOP_GAP = 14
 EDGE = 18                       # поле от краёв экрана
 CORNER_HALF_W = 125.0           # полуширина записи — по ней ставим угловые магниты
 DRAG_START_PX = 4
-MAGNET_PX = 110                 # отпустили ближе — остров едет к магниту
+MAGNET_PX = 40                  # отпустили ближе — остров едет к магниту; дальше — стоит, где отпустили
+DOCK_PX = 48                    # край капсулы ближе к краю экрана — прилипает ушком
+EAR_H = 60.0
+PANEL_HALF_W = 235.0            # панели у ушка встают внутрь экрана на эту полуширину
 THROW_MAGNET_PX = 320           # бросок ловится магнитом с большего расстояния
 THROW_MIN_SPEED = 900.0         # px/с: медленнее — это не бросок, а аккуратная установка
 THROW_MAX_SPEED = 4000.0
@@ -66,6 +73,61 @@ class Place:
         point = point if point is not None else QPointF(QCursor.pos())
         return QGuiApplication.screenAt(point.toPoint()) or QGuiApplication.primaryScreen()
 
+    def screen(self) -> QScreen:
+        """Монитор острова: тот, где его оставили, если он подключён; иначе — под курсором."""
+        name = self.cfg.get("island_screen") if self.cfg is not None else None
+        if name:
+            for screen in QGuiApplication.screens():
+                if screen.name() == name:
+                    return screen
+        return self.screen_at()
+
+    def dock(self, screen: QScreen | None = None) -> tuple[str, float, QRect] | None:
+        """(край, y центра ушка, рабочая область), если остров прилип к краю."""
+        screen = screen or self.screen()
+        entry = self._saved().get(screen.name())
+        if not isinstance(entry, dict) or entry.get("edge") not in ("left", "right"):
+            return None
+        area = screen.availableGeometry()
+        try:
+            fy = float(entry.get("y", 0.5))
+        except (TypeError, ValueError):
+            fy = 0.5
+        y = area.y() + fy * area.height()
+        y = min(max(y, area.y() + EAR_H / 2 + 4), area.y() + area.height() - EAR_H / 2 - 4)
+        return entry["edge"], y, area
+
+    def edge_near(self, drop: QPointF, velocity: QPointF, half_w: float) -> str | None:
+        """К какому краю прилипнуть: край капсулы (или точка долёта броска) у края экрана."""
+        area = self.screen_at(drop).availableGeometry()
+        x = drop.x()
+        speed = (velocity.x() ** 2 + velocity.y() ** 2) ** 0.5
+        if speed >= THROW_MIN_SPEED:
+            x += velocity.x() * (min(speed, THROW_MAX_SPEED) / speed) * THROW_S
+        if x - half_w <= area.x() + DOCK_PX:
+            return "left"
+        if x + half_w >= area.x() + area.width() - DOCK_PX:
+            return "right"
+        return None
+
+    def dock_target(self, edge: str, drop: QPointF, half_w: float) -> QPointF:
+        """Куда доехать капсуле, чтобы встать вплотную к краю (потом она свернётся в ушко)."""
+        area = self.screen_at(drop).availableGeometry()
+        x = area.x() + half_w if edge == "left" else area.x() + area.width() - half_w
+        y = min(max(drop.y(), area.y() + EAR_H / 2 + 4), area.y() + area.height() - EAR_H / 2 - 4)
+        return QPointF(x, y)
+
+    def save_dock(self, edge: str, point: QPointF) -> None:
+        if self.cfg is None:
+            return
+        screen = self.screen_at(point)
+        area = screen.availableGeometry()
+        data = dict(self._saved())
+        data[screen.name()] = {"edge": edge, "y": round((point.y() - area.y()) / area.height(), 4)}
+        self.cfg.set("island_place", data)
+        self.cfg.set("island_screen", screen.name())
+        self.cfg.save()
+
     @staticmethod
     def default_center(area: QRect) -> QPointF:
         return QPointF(area.x() + area.width() / 2, area.y() + area.height() - BOTTOM_GAP - CAPSULE_H / 2)
@@ -86,10 +148,16 @@ class Place:
     # ------------------------------------------------------------ место
     def center(self, screen: QScreen | None = None) -> QPointF:
         """Центр капсулы на экране (по умолчанию — на мониторе под курсором)."""
-        screen = screen or self.screen_at()
+        screen = screen or self.screen()
         area = screen.availableGeometry()
+        docked = self.dock(screen)
+        if docked:                                 # у ушка панели и подсказки встают внутрь экрана
+            edge, y, _ = docked
+            x = (area.x() + EDGE + PANEL_HALF_W if edge == "left"
+                 else area.x() + area.width() - EDGE - PANEL_HALF_W)
+            return self.clamp(QPointF(x, y), area)
         saved = self._saved().get(screen.name())
-        if not saved:
+        if not isinstance(saved, (list, tuple)) or len(saved) != 2:
             return self.default_center(area)
         fx, fy = saved
         return self.clamp(QPointF(area.x() + fx * area.width(), area.y() + fy * area.height()), area)
@@ -152,6 +220,7 @@ class Place:
             data[screen.name()] = [round((point.x() - area.x()) / area.width(), 4),
                                    round((point.y() - area.y()) / area.height(), 4)]
         self.cfg.set("island_place", data)
+        self.cfg.set("island_screen", screen.name())
         self.cfg.save()
 
     def reset(self, screen: QScreen | None = None) -> QPointF:
@@ -173,11 +242,13 @@ class Dragger:
     из своего таймера кадров.
     """
 
-    def __init__(self, widget, capsule_rect, place_window, on_moved=None) -> None:
+    def __init__(self, widget, capsule_rect, place_window, on_moved=None, dockable=False) -> None:
         self.widget = widget
         self.capsule_rect = capsule_rect
         self.place_window = place_window
         self.on_moved = on_moved
+        self.dockable = dockable        # только остров диктовки умеет прилипать ушком
+        self.edge: str | None = None    # к какому краю прилип при последнем отпускании
         self.dragging = False
         self._press = None              # (глобальная точка нажатия, центр капсулы тогда)
         self._samples: list[tuple[float, QPointF]] = []
@@ -235,8 +306,14 @@ class Dragger:
             if t1 - t0 > 0.005 and time.monotonic() - t1 < 0.08:      # остановился перед отпусканием — не бросок
                 velocity = (p1 - p0) / (t1 - t0)
         self._vel = velocity
-        self._target = PLACE.resolve(self._pos, velocity)
-        PLACE.save(self._target)
+        half_w = self.capsule_rect().width() / 2
+        self.edge = PLACE.edge_near(self._pos, velocity, half_w) if self.dockable else None
+        if self.edge:
+            self._target = PLACE.dock_target(self.edge, self._pos, half_w)
+            PLACE.save_dock(self.edge, self._target)
+        else:
+            self._target = PLACE.resolve(self._pos, velocity)
+            PLACE.save(self._target)
         return True
 
     def double_click(self, event) -> bool:
@@ -244,6 +321,7 @@ class Dragger:
             return False
         self._pos = self.current_center()
         self._vel = QPointF()
+        self.edge = None
         self._target = PLACE.reset(PLACE.screen_at(self._pos))
         return True
 
