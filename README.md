@@ -32,7 +32,7 @@ dictation works in ~99 languages.
 | **Live transcription** | Long dictation is cut at pauses and transcribed while you speak, so the text lands almost as soon as you stop |
 | **Window context** | Optional, off by default: names and terms from the window you dictate into are spelled right the first time |
 | **Stats** | Words dictated, time saved, streak, a 30-day chart; copy it as a picture to share |
-| **Island** | A black capsule at the bottom of the screen; drag it anywhere, or dock it to a screen edge as a slim tab that stays visible |
+| **Island** | A slim tab on the right screen edge that stays visible and slides out into a black capsule; drag it anywhere you like |
 | **Claude Code** | The island shows what your Claude Code sessions are doing and lets you approve commands |
 | **Ghost windows** | `Alt` + wheel over any window changes its opacity; at 30% and below clicks pass through |
 | **Project jump** | `Win+J` finds a project and opens its workspace: VS Code, Claude Code, Codex, dev server |
@@ -201,8 +201,8 @@ other programs. If a combo is already taken, the settings tell you right away.
 
 ## The island
 
-While you dictate, a black capsule grows out of a dot at the bottom of the
-screen: an amber lamp, a timer and a live audio wave, then "Обрабатываю"
+Out of the box the island sits as a slim tab on the right screen edge (see
+below). While you dictate, a black capsule grows out of it: an amber lamp, a timer and a live audio wave, then "Обрабатываю"
 (processing) and "Вставлено" (inserted). It never takes focus away from the
 window you're typing into.
 
@@ -213,7 +213,7 @@ to the bottom centre. The position and the monitor are remembered, so the
 island doesn't follow the cursor to another screen.
 
 Drop or throw the island against the left or right screen edge and it docks
-there as a slim 12×60 tab. The tab stays visible between dictations and shows
+there as a slim 12×60 tab (that's also where it starts). The tab stays visible between dictations and shows
 the state by colour: blue when ready, amber pulsing with your voice while
 recording, a running light while processing, green when inserted. Hover over it
 and the full capsule slides out; errors slide out on their own. Panels (rewrite,

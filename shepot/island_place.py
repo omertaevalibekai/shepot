@@ -13,6 +13,7 @@
 
 Ушко: остров диктовки, брошенный к левому или правому краю, прилипает к нему
 и сворачивается в узкую полоску 12×60 (hud.py). Запоминаются край и высота.
+Пока остров на мониторе никуда не перетаскивали, он стоит ушком у правого края.
 
 У верхней половины экрана панели (правка, карточки Claude) раскрываются вниз.
 """
@@ -35,6 +36,7 @@ MAGNET_PX = 40                  # отпустили ближе — остров
 DOCK_PX = 48                    # край капсулы ближе к краю экрана — прилипает ушком
 EAR_H = 60.0
 PANEL_HALF_W = 235.0            # панели у ушка встают внутрь экрана на эту полуширину
+DEFAULT_EDGE, DEFAULT_EAR_Y = "right", 0.5   # место по умолчанию: ушко справа посередине
 THROW_MAGNET_PX = 320           # бросок ловится магнитом с большего расстояния
 THROW_MIN_SPEED = 900.0         # px/с: медленнее — это не бросок, а аккуратная установка
 THROW_MAX_SPEED = 4000.0
@@ -86,6 +88,8 @@ class Place:
         """(край, y центра ушка, рабочая область), если остров прилип к краю."""
         screen = screen or self.screen()
         entry = self._saved().get(screen.name())
+        if entry is None:                          # ещё не трогали — ушко у правого края
+            entry = {"edge": DEFAULT_EDGE, "y": DEFAULT_EAR_Y}
         if not isinstance(entry, dict) or entry.get("edge") not in ("left", "right"):
             return None
         area = screen.availableGeometry()
@@ -214,11 +218,9 @@ class Place:
         screen = self.screen_at(point)
         area = screen.availableGeometry()
         data = dict(self._saved())
-        if (point - self.default_center(area)).manhattanLength() < 2:
-            data.pop(screen.name(), None)          # место по умолчанию не храним
-        else:
-            data[screen.name()] = [round((point.x() - area.x()) / area.width(), 4),
-                                   round((point.y() - area.y()) / area.height(), 4)]
+        # храним всегда, даже низ по центру: пустое место значит «ушко справа»
+        data[screen.name()] = [round((point.x() - area.x()) / area.width(), 4),
+                               round((point.y() - area.y()) / area.height(), 4)]
         self.cfg.set("island_place", data)
         self.cfg.set("island_screen", screen.name())
         self.cfg.save()

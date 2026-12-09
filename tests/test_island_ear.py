@@ -106,7 +106,24 @@ def test_docked_hud_rests_as_ear_between_dictations(cfg, monkeypatch):
     hud._finish_hide()
 
 
+def test_default_place_is_ear_on_the_right(cfg, monkeypatch):
+    a = area()
+    edge, y, _ = PLACE.dock()
+    assert edge == "right" and abs(y - (a.y() + a.height() / 2)) < 1
+    hud = _hud(monkeypatch)
+    hud.rest()
+    assert hud.isVisible() and hud._dock == "right"
+    hud._finish_hide()
+
+
+def test_double_click_reset_goes_bottom_centre_not_ear(cfg):
+    point = PLACE.reset(PLACE.screen())
+    assert PLACE.dock() is None
+    assert (PLACE.center() - point).manhattanLength() < 2
+
+
 def test_free_hud_still_hides_after_dictation(cfg, monkeypatch):
+    PLACE.save(PLACE.default_center(area()))
     hud = _hud(monkeypatch)
     hud.rest()
     assert not hud.isVisible()
