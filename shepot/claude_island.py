@@ -3,6 +3,10 @@
 Живёт там же, где остров диктовки, и уступает ему место: пока идёт запись,
 сжатый статус прячется, а карточка разрешения поднимается над ним (у верхнего
 края экрана — опускается под него). Его тоже можно перетащить левой кнопкой.
+
+Если остров диктовки прилип к краю ушком, отдельной капсулы нет: состояние
+сессий — точка на ушке, а список выезжает рядом, пока мышь на ушке или на нём.
+Карточка разрешения всплывает сама: её нужно решить.
 """
 
 from __future__ import annotations
@@ -10,7 +14,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
@@ -34,6 +38,7 @@ IDLE_MS = 200                      # опрос скрытого острова
 SPIN_EVERY = 3                     # спиннер: каждый 3-й кадр (~20 кадров/с)
 SECOND_FRAMES = 30                 # статичный остров: перерисовка раз в ~0,5 с
 SETTLE_PX, SETTLE_V = 0.5, 2.0     # пружина «доехала»: дальше кадры не нужны
+PEEK_GRACE_S = 0.6                 # ушко: столько список держится после ухода мыши
 
 CARD_STYLE = """
 QLabel#head { color: #ffffff; }
@@ -101,6 +106,7 @@ class ClaudeIsland(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._frame = 0                     # счётчик кадров: спиннер рисуем реже, чем считаем пружину
+        self._peek_until = 0.0              # ушко: до какого момента показывать список
 
     # ---------------------------------------------------------- карточка
     def _build_card(self) -> None:
@@ -223,10 +229,22 @@ class ClaudeIsland(QWidget):
         if self.view == "done" and time.monotonic() - self._done[2] > DONE_S:
             self._go(self._resting_view() if self._resting_view() != "list" else "compact")
         dictating = self.hud.active             # ушко в покое — не диктовка
-        wanted = self.view != "hidden" and not (dictating and self.view in ("compact", "list", "done"))
+        docked = self.hud.docked
+        folded = False
+        if docked:
+            if not self.isVisible() or self._frame % SECOND_FRAMES == 0:
+                self.hud.set_claude_signal(self._signal())
+            now = time.monotonic()
+            if self.hud.peeking or (self.isVisible() and self._mouse_inside()):
+                self._peek_until = now + PEEK_GRACE_S
+            folded = now > self._peek_until    # статус живёт точкой на ушке
+        else:
+            self.hud.set_claude_signal(None)
+        wanted = (self.view != "hidden"
+                  and not ((dictating or folded) and self.view in ("compact", "list", "done")))
         if wanted and not self.isVisible():
             self._w, self._h = hud.DOT_W, hud.CAPSULE_H
-            self._place(self.hud.capsule_anchor(), dictating)
+            self._place(self.hud.capsule_anchor(), dictating or docked)
             self.show()
         elif not wanted and self.isVisible():
             self.hide()
@@ -239,7 +257,7 @@ class ClaudeIsland(QWidget):
         dt = hud.FRAME_MS / 1000.0
         self.drag.tick(dt)
         if self.view == "perm" and not self.drag.busy:
-            self._place(self.hud.capsule_anchor(), dictating)
+            self._place(self.hud.capsule_anchor(), dictating or docked)
         tw, th = self._target()
         for attr, vattr, target in (("_w", "_vw", tw), ("_h", "_vh", th)):
             v = getattr(self, vattr) + (hud.STIFFNESS * (target - getattr(self, attr))
@@ -258,6 +276,20 @@ class ClaudeIsland(QWidget):
             self.update()                   # спиннер и секундомер: ~20 кадров/с хватает глазу
         elif self._frame % SECOND_FRAMES == 0:
             self.update()                   # редкий кадр: обновить текст статуса
+
+    def _signal(self) -> str | None:
+        """Что показать точкой на ушке: самое срочное состояние сессий."""
+        if self.view == "done":
+            return "done"
+        states = {s.state for s in self.bridge.snapshot()}
+        for state in ("wait", "ask", "think"):
+            if state in states:
+                return state
+        return None
+
+    def _mouse_inside(self) -> bool:
+        local = QPointF(self.mapFromGlobal(QCursor.pos()))
+        return self._rect().adjusted(-8, -8, 8, 8).contains(local)
 
     def _spinning(self) -> bool:
         if self.view not in ("compact", "list"):

@@ -130,3 +130,21 @@ def test_free_hud_still_hides_after_dictation(cfg, monkeypatch):
     hud.show_state("done", "Готово", hide_after=1.0)
     hud._leave()
     assert not hud.isVisible() or hud._leaving_at
+
+
+def test_claude_signal_shows_on_ear_and_wakes(cfg, monkeypatch):
+    hud = _hud(monkeypatch)
+    hud.rest()
+    assert hud.docked and not hud.peeking
+    hud._anim.stop()
+    hud.set_claude_signal("think")
+    assert hud._claude == "think" and hud._anim.isActive()
+    hud._finish_hide()
+    assert not hud.docked
+
+
+def test_drag_along_edge_stays_docked(cfg):
+    a = area()
+    y = a.y() + a.height() / 3
+    # отпустили в 65 px от края (так было у пользователя) — всё ещё ушко
+    assert PLACE.edge_near(QPointF(a.x() + a.width() - 65 - 20, y), QPointF(), 20) == "right"

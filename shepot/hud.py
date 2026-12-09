@@ -58,6 +58,12 @@ LISTENING_W = 250.0
 REPLY_COLOR = QColor(165, 139, 255)   # как «ждёт ответа» в острове Claude Code
 RECORDING = ("listening",)
 IDLE_COLOR = QColor(76, 155, 255)
+CLAUDE_COLORS = {                  # как в острове Claude Code
+    "think": QColor(217, 119, 87),
+    "wait": QColor(255, 196, 92),
+    "ask": QColor(165, 139, 255),
+    "done": QColor(48, 209, 88),
+}
 EAR_W = 12.0
 EAR_R = 8.0
 FOLD_STIFFNESS, FOLD_DAMPING = 260.0, 26.0
@@ -96,6 +102,7 @@ class Hud(QWidget):
         self._fold = 1.0             # 1 — полная капсула, 0 — ушко
         self._fold_v = 0.0
         self._hover = False
+        self._claude: str | None = None   # точка Claude Code на ушке: think | wait | ask | done
 
         self._font = QFont("Segoe UI")
         self._font.setPointSizeF(10.5)
@@ -169,6 +176,21 @@ class Hud(QWidget):
     def active(self) -> bool:
         """Идёт диктовка или показан итог; ушко в покое не в счёт."""
         return self.isVisible() and not self._leaving_at and self._state != "idle"
+
+    @property
+    def docked(self) -> bool:
+        """Остров стоит ушком у края и виден."""
+        return self._dock is not None and self.isVisible() and not self._leaving_at
+
+    @property
+    def peeking(self) -> bool:
+        """Мышь на ушке: рядом можно показать список сессий Claude Code."""
+        return self.docked and self._hover
+
+    def set_claude_signal(self, signal: str | None) -> None:
+        if signal != self._claude:
+            self._claude = signal
+            self._wake()
 
     def rest(self) -> None:
         """Показать ушко в покое, если остров прилип к краю; иначе спрятать покой."""
@@ -545,6 +567,11 @@ class Hud(QWidget):
             height = 22.0 if state == "idle" else 36.0
             painter.setBrush(QColor(color.red(), color.green(), color.blue(), 170 if state == "idle" else 255))
             painter.drawRoundedRect(QRectF(cx - 1.5, cy - height / 2, 3, height), 1.5, 1.5)
+        if self._claude and state == "idle":
+            color = CLAUDE_COLORS.get(self._claude)
+            if color is not None:
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(cx, rect.top() + 9), 2.8, 2.8)
 
 
 def _bang_pen() -> QPen:
