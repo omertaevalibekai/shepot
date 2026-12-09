@@ -32,7 +32,7 @@ dictation works in ~99 languages.
 | **Live transcription** | Long dictation is cut at pauses and transcribed while you speak, so the text lands almost as soon as you stop |
 | **Window context** | Optional, off by default: names and terms from the window you dictate into are spelled right the first time |
 | **Stats** | Words dictated, time saved, streak, a 30-day chart; copy it as a picture to share |
-| **Island** | A black capsule at the bottom of the screen; drag it anywhere, it snaps to magnets |
+| **Island** | A black capsule at the bottom of the screen; drag it anywhere, or dock it to a screen edge as a slim tab that stays visible |
 | **Claude Code** | The island shows what your Claude Code sessions are doing and lets you approve commands |
 | **Ghost windows** | `Alt` + wheel over any window changes its opacity; at 30% and below clicks pass through |
 | **Project jump** | `Win+J` finds a project and opens its workspace: VS Code, Claude Code, Codex, dev server |
@@ -208,8 +208,17 @@ window you're typing into.
 
 Drag the island with the left mouse button. Release it near a magnet (bottom
 or top centre, the four corners) or throw it towards one, and it springs
-there; otherwise it stays where you dropped it. Double-click returns it to the
-bottom centre. The position is remembered per monitor.
+there; otherwise it stays exactly where you dropped it. Double-click returns it
+to the bottom centre. The position and the monitor are remembered, so the
+island doesn't follow the cursor to another screen.
+
+Drop or throw the island against the left or right screen edge and it docks
+there as a slim 12×60 tab. The tab stays visible between dictations and shows
+the state by colour: blue when ready, amber pulsing with your voice while
+recording, a running light while processing, green when inserted. Hover over it
+and the full capsule slides out; errors slide out on their own. Panels (rewrite,
+Claude Code) open inside the screen next to it. Drag the tab away from the edge
+to undock it.
 
 ## Rewriting selected text
 
@@ -443,7 +452,7 @@ shepot/
   clipshot.py      clipboard image → PNG on disk → path in clipboard
   hotkeys.py       global hotkeys
   hud.py           the island: recording state and audio level
-  island_place.py  where the island sits, dragging and magnets
+  island_place.py  where the island sits, dragging, magnets and edge docking
   selection.py     reading the selected text of the active window
   edit_panel.py    the rewrite panel: styles and a custom request
   learn.py         dictionary that learns from your corrections
