@@ -148,3 +148,30 @@ def test_drag_along_edge_stays_docked(cfg):
     y = a.y() + a.height() / 3
     # отпустили в 65 px от края (так было у пользователя) — всё ещё ушко
     assert PLACE.edge_near(QPointF(a.x() + a.width() - 65 - 20, y), QPointF(), 20) == "right"
+
+
+def test_pressed_into_corner_docks(cfg):
+    a = area()
+    bottom = a.y() + a.height() - 28 + 10 - 20
+    # как у пользователя: вжали в правый нижний угол, но в ~200 px от края
+    assert PLACE.edge_near(QPointF(a.x() + a.width() * 0.9, bottom), QPointF(), 20) == "right"
+    assert PLACE.edge_near(QPointF(a.x() + a.width() * 0.1, a.y() + 34), QPointF(), 20) == "left"
+    # низ по центру — не угол
+    assert PLACE.edge_near(QPointF(a.x() + a.width() / 2, bottom), QPointF(), 20) is None
+    # бросок в угол
+    assert PLACE.edge_near(QPointF(a.x() + a.width() * 0.7, a.y() + a.height() / 2),
+                           QPointF(1500, 2500), 20) == "right"
+
+
+def test_claude_drag_moves_dictation_ear(cfg, monkeypatch):
+    a = area()
+    hud = _hud(monkeypatch)
+    hud.rest()
+    assert hud.docked
+    PLACE.save(PLACE.default_center(a))          # остров Claude утащили в середину
+    hud.follow_place()
+    assert not hud.isVisible() or hud._leaving_at
+    PLACE.save_dock("left", QPointF(a.x() + 20, a.y() + 300))
+    hud.follow_place()
+    assert hud.docked and hud._dock == "left" and hud.x() == a.x()
+    hud._finish_hide()

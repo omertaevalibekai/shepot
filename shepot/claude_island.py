@@ -92,7 +92,7 @@ class ClaudeIsland(QWidget):
         self._vw = self._vh = 0.0
         self._down = False                 # остров у верха экрана: растём вниз
         self.setMouseTracking(True)
-        self.drag = Dragger(self, self._rect, self._place_center)
+        self.drag = Dragger(self, self._rect, self._place_center, dockable=True)
         self._build_card()
 
         bridge.changed.connect(self._refresh)
@@ -424,15 +424,19 @@ class ClaudeIsland(QWidget):
         self.drag.move(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if self.drag.release(event) or not self._rect().contains(event.position()):
+        if self.drag.release(event):
+            self.hud.follow_place()        # перетащили остров Claude — остров диктовки туда же
             return                         # перетащили — это не щелчок
+        if not self._rect().contains(event.position()):
+            return
         if self.view == "compact":
             self._go("list")
         elif self.view == "list":
             self._go("compact")
 
     def mouseDoubleClickEvent(self, event) -> None:
-        self.drag.double_click(event)
+        if self.drag.double_click(event):
+            self.hud.follow_place()
 
     def keyPressEvent(self, event) -> None:
         # Разрешение — только мышью: окно не берёт фокус (WA_ShowWithoutActivating), а

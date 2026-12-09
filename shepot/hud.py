@@ -202,6 +202,20 @@ class Hud(QWidget):
         elif self.isVisible() and self._state == "idle":
             self._finish_hide()
 
+    def follow_place(self) -> None:
+        """Место сменили снаружи (перетащили остров Claude Code): встать туда же."""
+        if self.drag.busy:
+            return
+        if self.isVisible() and not self._leaving_at:
+            self._pending_dock = None
+            self._reposition()
+            if self._state == "idle" and not self._dock:
+                self._finish_hide()
+                return
+            self._fold = self._fold if self._dock else 1.0
+            self._wake()
+        self.rest()
+
     def capsule_anchor(self) -> QPoint:
         """Середина нижнего края капсулы на экране — сюда же встаёт панель правки.
 

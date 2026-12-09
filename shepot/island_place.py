@@ -33,6 +33,8 @@ EDGE = 18                       # поле от краёв экрана
 CORNER_HALF_W = 125.0           # полуширина записи — по ней ставим угловые магниты
 DRAG_START_PX = 4
 MAGNET_PX = 40                  # отпустили ближе — остров едет к магниту; дальше — стоит, где отпустили
+CORNER_ZONE = 0.2               # «угол»: крайняя пятая часть ширины у верха или низа
+CORNER_PRESS_PX = 30            # насколько близко к верху/низу — «вжали»
 DOCK_PX = 120                   # край капсулы ближе к краю экрана — прилипает ушком (вдоль края тащить можно)
 EAR_H = 60.0
 PANEL_HALF_W = 235.0            # панели у ушка встают внутрь экрана на эту полуширину
@@ -102,19 +104,35 @@ class Place:
         return entry["edge"], y, area
 
     def edge_near(self, drop: QPointF, velocity: QPointF, half_w: float) -> str | None:
-        """К какому краю прилипнуть: край капсулы (или точка долёта броска) у края экрана."""
+        """К какому краю прилипнуть.
+
+        Край капсулы (или точка долёта броска) у левого/правого края экрана —
+        к нему. Вжали в угол (прижали к верху или низу в крайней пятой части
+        ширины) — тоже ушко, у ближайшего бокового края."""
         area = self.screen_at(drop).availableGeometry()
-        x = drop.x()
+        x, y = drop.x(), drop.y()
         speed = (velocity.x() ** 2 + velocity.y() ** 2) ** 0.5
         if speed >= THROW_MIN_SPEED:
-            x += velocity.x() * (min(speed, THROW_MAX_SPEED) / speed) * THROW_S
-        if x - half_w <= area.x() + DOCK_PX:
+            scale = min(speed, THROW_MAX_SPEED) / speed * THROW_S
+            x += velocity.x() * scale
+            y += velocity.y() * scale
+        left, right = area.x(), area.x() + area.width()
+        if x - half_w <= left + DOCK_PX:
             return "left"
-        if x + half_w >= area.x() + area.width() - DOCK_PX:
+        if x + half_w >= right - DOCK_PX:
             return "right"
+        top = area.y() + TOP_GAP + CAPSULE_H / 2
+        bottom = area.y() + area.height() - BOTTOM_GAP + 10 - CAPSULE_H / 2
+        pressed = y <= top + CORNER_PRESS_PX or y >= bottom - CORNER_PRESS_PX
+        if pressed:
+            zone = area.width() * CORNER_ZONE
+            if x - half_w <= left + zone:
+                return "left"
+            if x + half_w >= right - zone:
+                return "right"
         return None
 
-    def dock_target(self, edge: str, drop: QPointF, half_w: float) -> QPointF:
+    def dock_target(self, edge: str, drop: QPointF, half_w: float) -> QPointF:  # noqa: D401
         """Куда доехать капсуле, чтобы встать вплотную к краю (потом она свернётся в ушко)."""
         area = self.screen_at(drop).availableGeometry()
         x = area.x() + half_w if edge == "left" else area.x() + area.width() - half_w
