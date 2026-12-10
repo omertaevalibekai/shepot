@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
@@ -33,12 +33,13 @@ MAX_W, MAX_H = 520.0, 260.0
 WIDTH, HEIGHT = int(MAX_W) + PAD * 2, int(MAX_H) + PAD * 2
 ROW_H = 46.0
 DONE_S = 2.8
+EAR_GRACE_S = 3.0                  # список по щелчку на ушке: столько ждём, пока мышь до него дойдёт
+EAR_LINGER_S = 1.2                 # мышь ушла со списка и ушка — через столько он закрывается
 LIFT_OVER_HUD = 56                 # карточка поверх острова диктовки, если тот на экране
 IDLE_MS = 200                      # опрос скрытого острова
 SPIN_EVERY = 3                     # спиннер: каждый 3-й кадр (~20 кадров/с)
 SECOND_FRAMES = 30                 # статичный остров: перерисовка раз в ~0,5 с
 SETTLE_PX, SETTLE_V = 0.5, 2.0     # пружина «доехала»: дальше кадры не нужны
-PEEK_GRACE_S = 0.6                 # ушко: столько список держится после ухода мыши
 
 CARD_STYLE = """
 QLabel#head { color: #ffffff; }
@@ -77,6 +78,7 @@ class ClaudeIsland(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.resize(WIDTH, HEIGHT)
         self.bridge, self.hud = bridge, dictation_hud
+        dictation_hud.earClicked.connect(self.toggle_from_ear)
         self.enabled = True                # через свойство: заодно говорит мосту, спрашивать ли разрешения
 
         self._font = QFont("Segoe UI"); self._font.setPointSizeF(10); self._font.setWeight(QFont.Medium)
@@ -87,6 +89,8 @@ class ClaudeIsland(QWidget):
 
         self.view = "hidden"               # hidden | compact | list | perm | done
         self._done = ("", "", 0.0)
+        self._ear_open = False              # список открыт щелчком по ушку
+        self._ear_until = 0.0
         self._request: Permission | None = None
         self._w = self._h = hud.CAPSULE_H
         self._vw = self._vh = 0.0
@@ -106,7 +110,6 @@ class ClaudeIsland(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._frame = 0                     # счётчик кадров: спиннер рисуем реже, чем считаем пружину
-        self._peek_until = 0.0              # ушко: до какого момента показывать список
 
     # ---------------------------------------------------------- карточка
     def _build_card(self) -> None:
@@ -180,11 +183,34 @@ class ClaudeIsland(QWidget):
         if self.view == "perm":
             return
         self._done = (name, line, time.monotonic())
+        if self._ear_open:
+            return                          # список открыт по щелчку — не подменять его
         self._go("done")
 
     def _refresh(self) -> None:
         if self.view in ("hidden", "compact"):
             self._go(self._resting_view())
+
+    # ------------------------------------------------------------ ушко
+    def toggle_from_ear(self) -> None:
+        """Щелчок по ушку: открыть рядом список сессий или закрыть его."""
+        if not self.enabled or self.view == "perm":
+            return
+        self._ear_open = not self._ear_open
+        if self._ear_open:
+            self._ear_until = time.monotonic() + EAR_GRACE_S
+            self._go("list")
+        else:
+            self._close_ear()
+
+    def _close_ear(self) -> None:
+        self._ear_open = False
+        if self.view == "list":
+            self._go("compact" if self._resting_view() != "hidden" else "hidden")
+
+    def _mouse_over(self) -> bool:
+        return self.isVisible() and self._rect().adjusted(-8, -8, 8, 8).contains(
+            QPointF(self.mapFromGlobal(QCursor.pos())))
 
     def _resting_view(self) -> str:
         busy = [s for s in self.bridge.snapshot() if s.state in ("think", "wait", "ask")]
@@ -234,12 +260,19 @@ class ClaudeIsland(QWidget):
         if docked:
             if not self.isVisible() or self._frame % SECOND_FRAMES == 0:
                 self.hud.set_claude_signal(self._signal())
-            now = time.monotonic()
-            if self.hud.peeking or (self.isVisible() and self._mouse_inside()):
-                self._peek_until = now + PEEK_GRACE_S
-            folded = now > self._peek_until    # статус живёт точкой на ушке
+            folded = True                       # у края остаётся только ушко: статус — точкой на нём
+            if self._ear_open:
+                now = time.monotonic()
+                if self._mouse_over() or self.hud.peeking:
+                    self._ear_until = now + EAR_LINGER_S
+                if now > self._ear_until or self.view != "list":
+                    self._close_ear()
+                else:
+                    folded = False
         else:
             self.hud.set_claude_signal(None)
+            if self._ear_open:
+                self._close_ear()
         wanted = (self.view != "hidden"
                   and not ((dictating or folded) and self.view in ("compact", "list", "done")))
         if wanted and not self.isVisible():
@@ -287,10 +320,6 @@ class ClaudeIsland(QWidget):
                 return state
         return None
 
-    def _mouse_inside(self) -> bool:
-        local = QPointF(self.mapFromGlobal(QCursor.pos()))
-        return self._rect().adjusted(-8, -8, 8, 8).contains(local)
-
     def _spinning(self) -> bool:
         if self.view not in ("compact", "list"):
             return False
@@ -336,8 +365,11 @@ class ClaudeIsland(QWidget):
             shadow.addRoundedRect(rect.adjusted(-step, -step + 3, step, step + 3), radius + step, radius + step)
             p.fillPath(shadow, QColor(0, 0, 0, 9))
         shape = QPainterPath(); shape.addRoundedRect(rect, radius, radius)
-        p.fillPath(shape, QColor(0, 0, 0))
-        p.setPen(QPen(QColor(255, 255, 255, 22), 1)); p.drawPath(shape)
+        if self._ear_open:
+            self._paint_glass(p, shape, rect)
+        else:
+            p.fillPath(shape, QColor(0, 0, 0))
+            p.setPen(QPen(QColor(255, 255, 255, 22), 1)); p.drawPath(shape)
         p.setClipPath(shape)
         tw, th = self._target()
         ready = min(1.0, max(0.0, (rect.width() - 60) / max(1.0, tw - 60)))
@@ -387,11 +419,32 @@ class ClaudeIsland(QWidget):
             p.setPen(Qt.NoPen); p.setBrush(COLORS[s.state]); p.drawEllipse(QRectF(x - 8, cy - 4, 8, 8))
             x -= 12
 
+    def _paint_glass(self, p: QPainter, shape: QPainterPath, rect: QRectF) -> None:
+        """Список у ушка — того же жидкого стекла, что и само ушко, только плотнее: его читают."""
+        p.fillPath(shape, QColor(18, 18, 24, 205))
+        sheen = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 40))
+        sheen.setColorAt(0.3, QColor(255, 255, 255, 6))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillPath(shape, sheen)
+        rim = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        rim.setColorAt(0.0, QColor(255, 255, 255, 110))
+        rim.setColorAt(1.0, QColor(255, 255, 255, 40))
+        p.setPen(QPen(rim, 1.0)); p.setBrush(Qt.NoBrush); p.drawPath(shape)
+
     def _paint_list(self, p: QPainter, rect: QRectF) -> None:
         sessions = [s for s in self.bridge.snapshot() if s.state != "idle"]
         y = rect.top() + 8
+        if not sessions:
+            p.setFont(self._font); p.setPen(QColor(255, 255, 255, 150))
+            p.drawText(QRectF(rect.left() + 20, y, rect.width() - 40, ROW_H), Qt.AlignVCenter | Qt.AlignLeft,
+                       t("Активных сессий Claude Code нет"))
+            return
         for s in sessions:
             row = QRectF(rect.left() + 8, y, rect.width() - 16, ROW_H)
+            if s.state in ("wait", "ask"):           # кто ждёт человека — подсвечен
+                tint = QColor(COLORS[s.state]); tint.setAlpha(34)
+                p.setPen(Qt.NoPen); p.setBrush(tint); p.drawRoundedRect(row.adjusted(0, 2, 0, -2), 12, 12)
             self._mark(p, QRectF(row.left() + 6, row.top(), 16, ROW_H).center(), s.state)
             p.setFont(self._font); p.setPen(QColor(255, 255, 255))
             p.drawText(QRectF(row.left() + 30, row.top() + 5, row.width() - 100, 20), Qt.AlignLeft | Qt.AlignVCenter, s.name)
@@ -427,7 +480,7 @@ class ClaudeIsland(QWidget):
         if self.drag.release(event):
             self.hud.follow_place()        # перетащили остров Claude — остров диктовки туда же
             return                         # перетащили — это не щелчок
-        if not self._rect().contains(event.position()):
+        if not self._rect().contains(event.position()) or self._ear_open:
             return
         if self.view == "compact":
             self._go("list")
@@ -442,6 +495,9 @@ class ClaudeIsland(QWidget):
         # Разрешение — только мышью: окно не берёт фокус (WA_ShowWithoutActivating), а
         # Enter, случайно попавший сюда после щелчка, не должен подтверждать команду.
         if self.view == "list" and event.key() == Qt.Key_Escape:
-            self._go("compact")
+            if self._ear_open:
+                self._close_ear()
+            else:
+                self._go("compact")
         else:
             super().keyPressEvent(event)

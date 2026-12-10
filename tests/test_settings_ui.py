@@ -98,7 +98,7 @@ def test_search_filters_sections(dialog):
     dlg, _cfg, _path = dialog
     dlg.search.setText("призрак")
     visible = [k for k, b in dlg.nav.items() if not b.isHidden()]
-    assert visible == ["windows"]
+    assert visible == ["tools"]
     dlg.search.setText("zzz")
     assert not dlg.nothing.isHidden()
 

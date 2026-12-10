@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QRadialGradient
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QRadialGradient
 
 INK = QColor(245, 245, 247)
 CARET = QColor(76, 155, 255)
@@ -46,3 +46,16 @@ def draw(painter: QPainter, rect: QRectF, caret: QColor = CARET, ground: bool = 
         bar(x, y, h, INK)
     bar(*CURSOR, caret)
     painter.restore()
+
+
+def icon() -> QIcon:
+    """Значок окна из того же рисунка: не зависит от файла .ico рядом с программой."""
+    result = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        draw(painter, QRectF(0, 0, size, size))
+        painter.end()
+        result.addPixmap(pixmap)
+    return result

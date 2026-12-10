@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QSizePolicy, QToolButton, QVBoxLayout, QWidget, QWidgetItem,
 )
 
+from . import soundwave
+
 FONT = "Segoe UI Variable Text"
 DISPLAY = "Segoe UI Variable Display"
 
@@ -94,10 +96,37 @@ def theme() -> Theme:
     return _theme
 
 
+_FAMILY: dict[str, str] = {}
+
+
+def _family(name: str) -> str:
+    """Есть ли шрифт в системе — проверяем один раз: exactMatch() стоит ~6 мс на вызов."""
+    if name not in _FAMILY:
+        _FAMILY[name] = name if QFont(name).exactMatch() else "Segoe UI"
+    return _FAMILY[name]
+
+
+def warm_fonts() -> None:
+    """Заранее проверить шрифты интерфейса: первое окно настроек открывается без паузы."""
+    _family(FONT)
+    _family(DISPLAY)
+
+
+def set_shown(widget: QWidget, shown: bool) -> None:
+    """Показать или спрятать виджет, не делая из него окно.
+
+    setVisible(True) у виджета без родителя (подпись, ещё не вставленная в
+    раскладку) создаёт на миг отдельное окно — при открытии настроек их
+    мелькала сотня. Без родителя виджет и так покажется вместе с ним.
+    """
+    if not shown:
+        widget.hide()
+    elif widget.parentWidget() is not None:
+        widget.show()
+
+
 def font(size: float, weight: QFont.Weight = QFont.Normal, display: bool = False) -> QFont:
-    f = QFont(DISPLAY if display else FONT)
-    if not f.exactMatch():
-        f = QFont("Segoe UI")
+    f = QFont(_family(DISPLAY if display else FONT))
     f.setPointSizeF(size)
     f.setWeight(weight)
     return f
@@ -150,7 +179,8 @@ class Switch(QAbstractButton):
         self.setFixedSize(51, 31)
         self.setFocusPolicy(Qt.StrongFocus)
         self._pos = 1.0 if checked else 0.0
-        self._anim = QPropertyAnimation(self, b"pos", self)
+        # не "pos": так называется положение самого виджета, и анимация двигала весь переключатель
+        self._anim = QPropertyAnimation(self, b"knob", self)
         self._anim.setDuration(260)
         self._anim.setEasingCurve(QEasingCurve.OutBack)
         self.toggled.connect(self._animate)
@@ -162,7 +192,7 @@ class Switch(QAbstractButton):
         self._pos = value
         self.update()
 
-    pos = Property(float, _get_pos, _set_pos)
+    knob = Property(float, _get_pos, _set_pos)
 
     def _animate(self, on: bool) -> None:
         self._anim.stop()
@@ -340,7 +370,7 @@ class Row(QWidget):
         self.title.setWordWrap(True)
         texts.addWidget(self.title)
         self.subtitle = label(subtitle, 9, "muted", wrap=True)
-        self.subtitle.setVisible(bool(subtitle))
+        set_shown(self.subtitle, bool(subtitle))
         texts.addWidget(self.subtitle)
         line.addLayout(texts, 1)
         if trailing is not None:
@@ -391,7 +421,7 @@ class Group(QWidget):
         f = self.title.font()
         f.setLetterSpacing(QFont.AbsoluteSpacing, 0.6)
         self.title.setFont(f)
-        self.title.setVisible(bool(title))
+        set_shown(self.title, bool(title))
         layout.addWidget(self.title)
         self.card = Card()
         self.rows_layout = QVBoxLayout(self.card)
@@ -400,7 +430,7 @@ class Group(QWidget):
         layout.addWidget(self.card)
         self.footer = label(footer, 9, "muted", wrap=True)
         self.footer.setContentsMargins(16, 0, 16, 0)
-        self.footer.setVisible(bool(footer))
+        set_shown(self.footer, bool(footer))
         layout.addWidget(self.footer)
         self.rows: list[Row] = []
 
@@ -412,7 +442,7 @@ class Group(QWidget):
 
     def set_footer(self, text: str) -> None:
         self.footer.setText(text)
-        self.footer.setVisible(bool(text))
+        set_shown(self.footer, bool(text))
 
     def relayout(self) -> None:
         """Разделитель — над каждой видимой строкой, кроме первой."""
@@ -537,7 +567,7 @@ def set_badge(lab: QLabel, text: str, kind: str) -> None:
     colors = {"ok": th.ok, "warn": th.warn, "bad": th.bad, "": (th.raised, th.muted)}
     bg, fg = colors.get(kind, colors[""])
     lab.setText(text)
-    lab.setVisible(bool(text))
+    set_shown(lab, bool(text))
     lab.setStyleSheet(f"QLabel {{ background: {bg}; color: {fg}; border-radius: 12px; padding: 0 10px; }}")
 
 
@@ -837,15 +867,14 @@ def draw_icon(p: QPainter, spec: str, box: QRectF) -> None:
 # ------------------------------------------------------------ живой остров
 
 class IslandPreview(QWidget):
-    """Чёрная капсула записи с живыми столбиками — как остров Шёпота на экране."""
-
-    HEIGHTS = (8, 14, 20, 12, 18, 22, 10, 16, 21, 9, 15, 19, 11, 7)
+    """Чёрная капсула записи с волной точек — как остров Шёпота на экране."""
 
     def __init__(self, caption: str, parent=None) -> None:
         super().__init__(parent)
         self.caption = caption
         self.setFixedHeight(150)
         self._t = 0.0
+        self._wave = soundwave.Wave("listening")
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(33)
@@ -853,6 +882,7 @@ class IslandPreview(QWidget):
     def _tick(self) -> None:
         if self.isVisible():
             self._t += 0.033
+            self._wave.tick(0.033)
             self.update()
 
     def paintEvent(self, _event) -> None:
@@ -894,13 +924,8 @@ class IslandPreview(QWidget):
         p.setPen(QColor("#FF9F0A"))
         seconds = int(self._t) % 60
         p.drawText(QRectF(cap.left() + 36, cap.top(), 50, cap.height()), Qt.AlignVCenter, f"0:{seconds:02d}")
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#FFFFFF"))
-        for i, h in enumerate(self.HEIGHTS):
-            k = 0.35 + 0.65 * abs(math.sin(self._t * (2.2 + (i % 5) * 0.4) + i * 0.7))
-            height = max(3.0, h * k)
-            x = cap.right() - 22 - (len(self.HEIGHTS) - 1 - i) * 5.4
-            p.drawRoundedRect(QRectF(x, cap.center().y() - height / 2, 2.6, height), 1.3, 1.3)
+        field = QRectF(cap.right() - 24 - 84, cap.center().y() - 14, 84, 28)
+        soundwave.draw_dots(p, field, self._wave, QColor("#FFFFFF"), size=2.6, gap=2.2)
         p.setFont(font(9.5))
         p.setPen(QColor(th.muted if th.dark else "#3A3A3F"))
         p.drawText(QRectF(r.left(), cap.bottom() + 16, r.width(), 22), Qt.AlignHCenter | Qt.AlignTop, self.caption)

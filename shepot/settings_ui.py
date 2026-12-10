@@ -7,15 +7,17 @@
 
 from __future__ import annotations
 
+import math
+
 import shiboken6
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDoubleSpinBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from . import __version__, audio, claude_hooks, clipshot, hotkeys, i18n, ios, logo, providers, secrets, startup
+from . import __version__, audio, claude_hooks, clipshot, hotkeys, i18n, ios, logo, providers, secrets, soundwave, startup
 from .i18n import t
 from .polish import LANGUAGE_NAMES
 
@@ -42,10 +44,11 @@ ICONS = {
     "claude": "M 12 3 L 13.8 8.2 L 19 10 L 13.8 11.8 L 12 17 L 10.2 11.8 L 5 10 L 10.2 8.2 Z",
     "windows": "M 4 5 L 11 5 L 11 11 L 4 11 Z; M 13 5 L 20 5 L 20 11 L 13 11 Z;"
                " M 4 13 L 11 13 L 11 19 L 4 19 Z; M 13 13 L 20 13 L 20 19 L 13 19 Z",
-    "shots": "M 4 8 L 4 5 L 7 5; M 17 5 L 20 5 L 20 8; M 20 16 L 20 19 L 17 19; M 7 19 L 4 19 L 4 16; M 9 12 L 15 12",
+    "island": "M 7 8 L 17 8 L 20.5 12 L 17 16 L 7 16 L 3.5 12 Z; M 7.5 12 L 7.7 12; M 12 10.5 L 12 13.5; M 15 10 L 15 14",
+    "tools": "M 14.5 4.5 A 4 4 0 0 0 10 9.8 L 4.5 15.3 L 4.5 19.5 L 8.7 19.5 L 14.2 14 A 4 4 0 0 0 19.5 9.5 L 17 12 L 13.5 11 L 12.5 7.5 Z",
 }
 COLORS = {"general": "#8E8E93", "keys": "#FF9F0A", "text": "#0A84FF", "engine": "#BF5AF2",
-          "insert": "#30D158", "claude": "#D97757", "windows": "#5E5CE6", "shots": "#32ADE6"}
+          "insert": "#30D158", "island": "#32ADE6", "claude": "#D97757", "tools": "#5E5CE6"}
 THEMES = (("auto", "Как в Windows"), ("dark", "Тёмная"), ("light", "Светлая"))
 
 
@@ -428,32 +431,116 @@ class Page(QScrollArea):
         self.body.addStretch(1)
 
 
-class HeroCard(ios.Card):
-    """Карточка приложения наверху «Основного» — как карточка Apple ID в настройках iPhone."""
+class KeyCaps(QWidget):
+    """Колпачки клавиш в строке текста: «Нажмите [Ctrl] + [Space]»."""
 
-    def __init__(self, key_ok: bool) -> None:
+    def __init__(self, value: str, parent=None) -> None:
+        super().__init__(parent)
+        self.set_value(value)
+
+    def set_value(self, value: str) -> None:
+        self._parts = hotkeys.display_parts(value) if value else []
+        self.setFixedSize(int(ios.keycaps_width(self._parts)) + 4 if self._parts else 0, 30)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        if self._parts:
+            p = QPainter(self)
+            ios.draw_keycaps(p, QRectF(self.rect()), self._parts)
+
+
+class MiniIsland(QWidget):
+    """Кусочек экрана с ушком записи у правого края: так остров выглядит во время диктовки."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(206, 70)
+        self._wave = soundwave.Wave("listening")
+        self._t = 0.0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(33)
+
+    def _tick(self) -> None:
+        if self.isVisible():
+            self._t += 0.033
+            self._wave.tick(0.033)
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        th = ios.theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        grad = QLinearGradient(r.topLeft(), r.bottomRight())
+        grad.setColorAt(0, QColor("#2A3550" if th.dark else "#D6E1F6"))
+        grad.setColorAt(1, QColor("#15181F" if th.dark else "#EEF1F7"))
+        path = QPainterPath()
+        path.addRoundedRect(r, 11, 11)
+        p.fillPath(path, grad)
+        p.setClipPath(path)
+        cap = QRectF(r.right() - 150, r.top() + 12, 152, 30)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#0B0B0F"))
+        p.drawRoundedRect(cap, 15, 15)
+        lamp = QPointF(cap.left() + 15, cap.center().y())
+        p.setBrush(QColor(255, 159, 10, int(60 + 50 * (0.5 + 0.5 * math.sin(self._t * 3)))))
+        p.drawEllipse(lamp, 7, 7)
+        p.setBrush(QColor("#FF9F0A"))
+        p.drawEllipse(lamp, 3.4, 3.4)
+        p.setPen(QColor("#FF9F0A"))
+        p.setFont(QFont("Consolas", 8))
+        p.drawText(QRectF(cap.left() + 26, cap.top(), 34, cap.height()), Qt.AlignVCenter,
+                   f"0:{int(self._t) % 60:02d}")
+        soundwave.draw_dots(p, QRectF(cap.left() + 62, cap.top() + 5, 72, cap.height() - 10),
+                            self._wave, QColor("#FFFFFF"), size=2.2, gap=1.9)
+        p.setClipping(False)
+        p.setPen(QColor(th.muted))
+        p.setFont(ios.font(8))
+        p.drawText(QRectF(r.left() + 10, r.bottom() - 22, r.width() - 20, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   t("так выглядит запись"))
+
+
+class HeroCard(ios.Card):
+    """Шапка «Основного»: знак, как начать диктовку, и как выглядит запись."""
+
+    def __init__(self, key_ok: bool, hotkey: str) -> None:
         super().__init__()
         row = QHBoxLayout(self)
-        row.setContentsMargins(18, 16, 18, 16)
+        row.setContentsMargins(18, 14, 14, 14)
         row.setSpacing(16)
-        row.addWidget(LogoMark(64))
+        row.addWidget(LogoMark(56), 0, Qt.AlignVCenter)
         texts = QVBoxLayout()
-        texts.setSpacing(3)
+        texts.setSpacing(4)
         texts.addStretch(1)
-        texts.addWidget(ios.label(t("Шёпот"), 16, "ink", QFont.DemiBold, display=True))
-        texts.addWidget(ios.label(t("Голос в текст в любом окне · версия {v}", v=__version__), 9.5, "muted"))
+        title = QHBoxLayout()
+        title.setSpacing(10)
+        title.addWidget(ios.label(t("Шёпот"), 15, "ink", QFont.DemiBold, display=True))
+        title.addWidget(ios.badge(t("Ключ OpenAI подключён") if key_ok else t("Нужен ключ OpenAI"),
+                                  "ok" if key_ok else "warn"), 0, Qt.AlignVCenter)
+        title.addStretch(1)
+        texts.addLayout(title)
+        how = QHBoxLayout()
+        how.setSpacing(6)
+        how.addWidget(ios.label(t("Нажмите"), 10, "muted"))
+        self.keys = KeyCaps(hotkey)
+        how.addWidget(self.keys)
+        how.addWidget(ios.label(t("в любом окне и говорите"), 10, "muted"))
+        how.addStretch(1)
+        texts.addLayout(how)
+        texts.addWidget(ios.label(t("версия {v}", v=__version__), 8.6, "faint"))
         texts.addStretch(1)
         row.addLayout(texts, 1)
-        row.addWidget(ios.badge(t("Ключ OpenAI подключён") if key_ok else t("Нужен ключ OpenAI"),
-                                "ok" if key_ok else "warn"), 0, Qt.AlignVCenter)
+        row.addWidget(MiniIsland(), 0, Qt.AlignVCenter)
 
 
 class SettingsDialog(QDialog):
     def __init__(self, cfg, parent=None, focus_keys: bool = False) -> None:
         super().__init__(parent)
         self.cfg = cfg
-        ios.set_theme(cfg.get("ui_theme") or "dark")
-        self.setMinimumSize(920, 620)
+        ios.set_theme(cfg.get("ui_theme") or "light")
+        self.setWindowIcon(logo.icon())
+        self.setMinimumSize(900, 620)
         screen = self.screen().availableGeometry() if self.screen() else None
         self.resize(1060, min(780, int(screen.height() * 0.88)) if screen else 780)
         self._root = QHBoxLayout(self)
@@ -488,13 +575,13 @@ class SettingsDialog(QDialog):
         self.nav: dict[str, ios.NavButton] = {}
         sections = [
             ("general", t("Основное"), t("Язык, оформление, ключи доступа к моделям и то, как Шёпот ведёт себя на компьютере."), self._general),
-            ("keys", t("Горячие клавиши"), t("Любая клавиша, сочетание, одиночный правый Ctrl или боковая кнопка мыши."), self._hotkeys),
+            ("keys", t("Клавиши"), t("Любая клавиша, сочетание, одиночный правый Ctrl или боковая кнопка мыши."), self._hotkeys),
             ("text", t("Текст"), t("Что модель делает с расшифровкой, прежде чем текст попадёт в окно."), self._text),
             ("engine", t("Распознавание"), t("Где ваш голос превращается в текст и какая модель его чистит."), self._engine),
             ("insert", t("Вставка"), t("Как готовый текст попадает в окно, где стоит курсор."), self._insert),
+            ("island", t("Остров"), t("Капсула, которая показывает запись, обработку и результат."), self._island),
             ("claude", "Claude Code", t("Остров показывает, что делают сессии, и даёт ответить им, не открывая терминал."), self._claude),
-            ("windows", t("Окна"), t("Прозрачные окна."), self._windows),
-            ("shots", t("Скриншоты"), t("Чтобы Ctrl+V вставлял путь к снимку там, где картинку не вставить."), self._shots),
+            ("tools", t("Инструменты"), t("Скриншоты в терминал и прозрачные окна. По умолчанию выключены."), self._tools),
         ]
         for key, title, lead, build in sections:
             page = Page(title, lead)
@@ -514,7 +601,7 @@ class SettingsDialog(QDialog):
         th = ios.theme()
         side = QFrame()
         side.setObjectName("side")
-        side.setFixedWidth(280)
+        side.setFixedWidth(240)
         side.setStyleSheet(f"#side {{ background: {th.sidebar}; border-right: 1px solid {th.line}; }}")
         col = QVBoxLayout(side)
         col.setContentsMargins(14, 18, 14, 16)
@@ -604,7 +691,8 @@ class SettingsDialog(QDialog):
 
     # -------------------------------------------------------------- разделы
     def _general(self, page: Page) -> None:
-        page.body.addWidget(HeroCard(bool(secrets.get(secrets.OPENAI))))
+        self.hero = HeroCard(bool(secrets.get(secrets.OPENAI)), self.cfg.get("hotkey") or "ctrl+space")
+        page.body.addWidget(self.hero)
 
         g = page.group(t("Оформление"))
         choice = self.cfg.get("ui_language") or "auto"
@@ -630,17 +718,12 @@ class SettingsDialog(QDialog):
         g = page.group(t("Запуск"))
         self.autostart = ios.Switch(startup.is_enabled())
         self._row(page, g, t("Запускать вместе с Windows"), self.autostart)
-        self.hud = self._switch("hud")
-        self._row(page, g, t("Показывать остров"), self.hud, t("Капсула внизу экрана: запись, обработка, результат"))
         self.play_sounds = self._switch("play_sounds")
         self._row(page, g, t("Звуки"), self.play_sounds)
         self.check_updates = self._switch("check_updates")
         self._row(page, g, t("Сообщать о новых версиях"), self.check_updates, t("Раз в сутки спрашивать GitHub о релизе"))
 
     def _hotkeys(self, page: Page) -> None:
-        self.island = ios.IslandPreview("")
-        page.body.addWidget(self.island)
-
         g = self.hotkey_group = page.group(t("Диктовка"))
         self.hotkey_mode = ios.Segmented([("toggle", t("Переключатель")), ("ptt", t("Удержание")),
                                           ("pair", t("Две клавиши"))], self.cfg.get("hotkey_mode"))
@@ -792,6 +875,19 @@ class SettingsDialog(QDialog):
         self.reply_row = self._row(page, g, t("Клавиша ответа"), self.claude_reply_capture)
         self._sync_claude_hooks()
 
+    def _island(self, page: Page) -> None:
+        self.island = ios.IslandPreview("")
+        page.body.addWidget(self.island)
+        g = page.group(t("Остров"), t("Бросьте остров к левому или правому краю или вожмите в угол, и он станет "
+                                      "ушком. Потяните ушко от края, и он снова станет капсулой там, где вы её "
+                                      "отпустили."))
+        self.hud = self._switch("hud")
+        self._row(page, g, t("Показывать остров"), self.hud, t("Запись, обработка и результат"))
+
+    def _tools(self, page: Page) -> None:
+        self._shots(page)
+        self._windows(page)
+
     def _windows(self, page: Page) -> None:
         g = page.group(t("Окна-призраки"), t("Шаг 10 %. Alt + средняя кнопка возвращает 100 %. На 30 % и ниже "
                                              "клики проходят сквозь окно. Alt + колесо перестаёт доходить до программ."))
@@ -799,7 +895,7 @@ class SettingsDialog(QDialog):
         self._row(page, g, t("Alt + колесо — прозрачность"), self.ghost)
 
     def _shots(self, page: Page) -> None:
-        g = page.group("", t("Win+Shift+S — и в буфере окажется путь к PNG вместо картинки. Тумблер есть и в "
+        g = page.group(t("Скриншоты в терминал"), t("Win+Shift+S — и в буфере окажется путь к PNG вместо картинки. Тумблер есть и в "
                              "меню значка в трее, чтобы включать на ходу."))
         self.clipshot = self._switch("clipshot")
         self.clipshot.toggled.connect(lambda _: self._sync())
@@ -826,6 +922,7 @@ class SettingsDialog(QDialog):
         self.hotkey_verdict.setText(text)
         self.hotkey_verdict.setStyleSheet(f"QLabel {{ color: {fg}; background: {bg}; border-radius: 12px;"
                                           " padding: 11px 16px; }")
+        self.hero.keys.set_value(self.hotkey_capture.value())
         key = hotkeys.display(self.hotkey_capture.value()) or "—"
         self.island.caption = (t("Держите {key}, пока говорите", key=key) if mode == "ptt"
                                else t("Так выглядит запись. Начать — {key}", key=key))

@@ -140,6 +140,9 @@ class Controller(QObject):
         self.hud = Hud()
         self.hud.keep_ear = bool(self.cfg.get("hud"))
         QTimer.singleShot(0, self.hud.rest)        # остров прилип к краю — ушко видно сразу
+        # база шрифтов Windows грузится ~1,5 с при первом подборе шрифта: делаем это
+        # в простое после запуска, а не когда человек открыл настройки
+        QTimer.singleShot(4000, ios.warm_fonts)
         self.recorder = audio.Recorder(
             on_level=self.levelChanged.emit,
             on_auto_stop=self.requestFinish.emit,

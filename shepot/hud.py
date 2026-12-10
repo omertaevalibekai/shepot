@@ -18,13 +18,14 @@ import math
 import time
 from collections import deque
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF
+from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF, Signal
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontMetricsF, QPainter, QPainterPath,
-    QPen, QRadialGradient,
+    QLinearGradient, QPen, QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
+from . import soundwave
 from .island_place import EAR_H, PLACE, Dragger, no_activate
 from .i18n import t
 
@@ -66,7 +67,10 @@ CLAUDE_COLORS = {                  # как в острове Claude Code
 }
 EAR_W = 12.0
 EAR_R = 8.0
-FOLD_STIFFNESS, FOLD_DAMPING = 260.0, 26.0
+EAR_PEEK = 7.0                 # на столько ушко выдвигается из-за края под мышью
+FOLD_STIFFNESS, FOLD_DAMPING = 300.0, 19.0   # недодемпфировано: капсула с отскоком «прилипает»
+DOCK_EARLY_PX = 36.0           # ближе к краю — уже сворачиваемся, не дожидаясь конца броска
+STICK_S = 0.55                 # сколько ушко «пружинит» по высоте после прилипания
 
 
 def _animations_enabled() -> bool:
@@ -81,6 +85,8 @@ def _animations_enabled() -> bool:
 
 class Hud(QWidget):
     """Окно-остров: не забирает фокус; капсулу можно перетащить, мимо неё клики проходят."""
+
+    earClicked = Signal()        # щёлкнули по ушку (не перетаскивая): рядом открыть список сессий
 
     def __init__(self) -> None:
         super().__init__(
@@ -102,6 +108,10 @@ class Hud(QWidget):
         self._fold = 1.0             # 1 — полная капсула, 0 — ушко
         self._fold_v = 0.0
         self._hover = False
+        self._peek = 0.0             # 0..1: ушко выдвинуто под мышью
+        self._slide = 0.0            # сдвиг капсулы к краю в момент прилипания, уходит в 0
+        self._slide_v = 0.0
+        self._stuck_at = 0.0         # когда прилипли — для «желе» по высоте
         self._claude: str | None = None   # точка Claude Code на ушке: think | wait | ask | done
 
         self._font = QFont("Segoe UI")
@@ -123,6 +133,7 @@ class Hud(QWidget):
         self._hint = ""
         self._levels = deque([0.0] * BARS, maxlen=BARS)
         self._level = 0.0
+        self._wave = soundwave.Wave("listening")   # поле точек справа в капсуле записи
         self._started = 0.0          # начало записи — для таймера
         self._shown_at = 0.0         # для проявления
         self._leaving_at = 0.0       # 0 — остров не уходит
@@ -154,6 +165,7 @@ class Hud(QWidget):
         if state == "listening":
             self._levels = deque([0.0] * BARS, maxlen=BARS)
             self._level = 0.0
+            self._wave.reset()
             self._started = now
         self._hide_timer.stop()
         if appearing:
@@ -274,7 +286,8 @@ class Hud(QWidget):
     def _target_fold(self) -> float:
         if not self._dock or self._leaving_at:
             return 1.0 if not self._dock else 0.0
-        if self._hover or self.drag.dragging or self._state == "error":
+        # у края видно только ушко: капсула выезжает, лишь пока его тянут, и при ошибке
+        if self.drag.dragging or self._state == "error":
             return 1.0
         return 0.0
 
@@ -302,9 +315,8 @@ class Hud(QWidget):
         self._last_tick = now
 
         self.drag.tick(dt)
-        if self._pending_dock and not self.drag.busy:
-            self._dock, self._pending_dock = self._pending_dock, None   # доехал к краю — сворачиваемся
-            self._reposition()
+        if self._pending_dock and (not self.drag.busy or self._near_edge()):
+            self._stick()
         if self._dock:
             self._hover = self._hovered()
         fold_target = self._target_fold()
@@ -314,6 +326,14 @@ class Hud(QWidget):
             self._fold = max(-0.05, min(1.1, self._fold + self._fold_v * dt))
         else:
             self._fold, self._fold_v = fold_target, 0.0
+        peek_target = 1.0 if (self._dock and self._hover and not self.drag.busy) else 0.0
+        if self._motion:
+            self._peek += (peek_target - self._peek) * min(1.0, dt * 14.0)
+            accel = STIFFNESS * (0.0 - self._slide) - DAMPING * self._slide_v
+            self._slide_v += accel * dt
+            self._slide += self._slide_v * dt
+        else:
+            self._peek, self._slide, self._slide_v = peek_target, 0.0, 0.0
         target = self._target_width()
         if self._motion:
             accel = STIFFNESS * (target - self._width) - DAMPING * self._velocity
@@ -323,6 +343,7 @@ class Hud(QWidget):
             self._width, self._velocity = target, 0.0
 
         if self._state in RECORDING and not self._leaving_at:
+            self._wave.tick(dt, self._level)
             self._sample_acc += dt
             while self._sample_acc >= SAMPLE_S:
                 self._sample_acc -= SAMPLE_S
@@ -336,9 +357,28 @@ class Hud(QWidget):
             self._leave()                          # унесли ушко от края — покой больше не показываем
         self.update()
         settled = (abs(self._fold - fold_target) < 0.01 and abs(self._fold_v) < 0.05
-                   and abs(self._width - target) < 0.5 and abs(self._velocity) < 1.0)
+                   and abs(self._width - target) < 0.5 and abs(self._velocity) < 1.0
+                   and abs(self._peek - peek_target) < 0.01 and abs(self._slide) < 0.5
+                   and now - self._stuck_at > STICK_S)
         if self._state == "idle" and self._dock and settled and not self._hover and not self.drag.busy:
             self._anim.stop()                      # ушко в покое кадров не тратит; разбудит наведение
+
+    def _near_edge(self) -> bool:
+        """Бросок почти долетел до края: можно сворачиваться, не дожидаясь остановки."""
+        target, pos = self.drag._target, self.drag._pos
+        if self.drag.dragging or target is None or pos is None:
+            return False
+        return abs(target.x() - pos.x()) < DOCK_EARLY_PX and abs(target.y() - pos.y()) < DOCK_EARLY_PX
+
+    def _stick(self) -> None:
+        """Прилипнуть к краю: окно встаёт к краю, а капсула доезжает до него сама, сжимаясь в ушко."""
+        before = self.mapToGlobal(self._capsule_rect().center().toPoint()).x()
+        self.drag._target = None
+        self._dock, self._pending_dock = self._pending_dock, None
+        self._reposition()
+        after = self.mapToGlobal(self._capsule_rect().center().toPoint()).x()
+        self._slide, self._slide_v = float(before - after), 0.0
+        self._stuck_at = time.monotonic()
 
     def _hovered(self) -> bool:
         local = QPointF(self.mapFromGlobal(QCursor.pos()))
@@ -371,9 +411,15 @@ class Hud(QWidget):
         if not self._dock:
             return QRectF((WIDTH - width) / 2, PAD, width, CAPSULE_H)
         f = max(0.0, min(1.0, self._fold))
-        w = EAR_W + (width - EAR_W) * f
+        ear_w = EAR_W + EAR_PEEK * self._peek
+        w = ear_w + (width - ear_w) * f
         h = EAR_H + (CAPSULE_H - EAR_H) * f
+        since = time.monotonic() - self._stuck_at
+        if self._motion and since < STICK_S:
+            # «желе»: прилипшее ушко пару раз качнётся по высоте и успокоится
+            h *= 1.0 + 0.12 * math.exp(-since * 7.0) * math.cos(since * 26.0)
         x = 0.0 if self._dock == "left" else WIDTH - w
+        x = max(0.0, min(WIDTH - w, x + self._slide))
         return QRectF(x, (HEIGHT - h) / 2, w, h)
 
     def _shape_rect(self, rect: QRectF) -> tuple[QRectF, float]:
@@ -406,6 +452,9 @@ class Hud(QWidget):
         if self.drag.release(event):
             self._pending_dock = self.drag.edge
             self._wake()
+        elif (self._dock and event.button() == Qt.LeftButton
+              and self._capsule_rect().contains(event.position())):
+            self.earClicked.emit()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if self.drag.double_click(event):
@@ -438,18 +487,22 @@ class Hud(QWidget):
 
         # мягкая тень: несколько расширяющихся контуров с малой прозрачностью;
         # в руке — тень глубже, остров «приподнят»
+        glass = self._glass()
         painter.setPen(Qt.NoPen)
         for step in range(9 if self.drag.dragging else 6, 0, -1):
             shadow = QPainterPath()
             shadow.addRoundedRect(shape.adjusted(-step, -step + 3, step, step + 3),
                                   radius + step, radius + step)
-            painter.fillPath(shadow, QColor(0, 0, 0, 9))
+            painter.fillPath(shadow, QColor(0, 0, 0, int(9 * (1.0 - 0.55 * glass))))
 
         capsule = QPainterPath()
         capsule.addRoundedRect(shape, radius, radius)
-        painter.fillPath(capsule, QColor(0, 0, 0))
-        painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
-        painter.drawPath(capsule)
+        if glass > 0.0:
+            self._paint_glass(painter, capsule, shape, glass)
+        else:
+            painter.fillPath(capsule, QColor(0, 0, 0))
+            painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
+            painter.drawPath(capsule)
 
         if self._dock and self._fold < 0.5:
             painter.save()
@@ -502,15 +555,8 @@ class Hud(QWidget):
             painter.drawText(QRectF(rect.left() + 82, rect.top(), room, rect.height()),
                              Qt.AlignVCenter | Qt.AlignLeft, text)
 
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(255, 255, 255))
-        step, bar_w = 5.0, 2.4
-        center = rect.center().y()
-        right = rect.right() - 20
-        for index, level in enumerate(self._levels):
-            height = 2.5 + level * 21.0
-            x = right - (BARS - 1 - index) * step
-            painter.drawRoundedRect(QRectF(x, center - height / 2, bar_w, height), 1.2, 1.2)
+        field = QRectF(rect.right() - 16 - 88, rect.center().y() - 14, 88, 28)
+        soundwave.draw_dots(painter, field, self._wave, QColor(255, 255, 255), size=3.0, gap=2.3)
 
     def _draw_status(self, painter: QPainter, rect: QRectF, now: float) -> None:
         color = COLORS.get(self._state, COLORS["processing"])
@@ -553,6 +599,41 @@ class Hud(QWidget):
             hint_rect = text_rect.adjusted(metrics.horizontalAdvance(label) + 10, 0, 0, 0)
             painter.drawText(hint_rect, Qt.AlignVCenter | Qt.AlignLeft, self._hint)
 
+
+    def _glass(self) -> float:
+        """Насколько остров сейчас стеклянный: ушко — целиком, развёрнутая капсула — нет."""
+        if not self._dock:
+            return 0.0
+        return max(0.0, min(1.0, 1.0 - self._fold * 1.6))
+
+    def _paint_glass(self, painter: QPainter, path: QPainterPath, shape: QRectF, glass: float) -> None:
+        """Жидкое стекло: полупрозрачная тёмная толща, блик сверху, светлый ободок и отсвет у кромки."""
+        painter.save()
+        painter.fillPath(path, QColor(16, 16, 22, int(255 - (255 - 120) * glass)))
+        painter.setClipPath(path)
+
+        sheen = QLinearGradient(shape.topLeft(), shape.bottomLeft())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, int(85 * glass)))
+        sheen.setColorAt(0.38, QColor(255, 255, 255, int(16 * glass)))
+        sheen.setColorAt(0.62, QColor(255, 255, 255, 0))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, int(26 * glass)))   # отражённый свет снизу
+        painter.fillPath(path, sheen)
+
+        # отсвет вдоль кромки, обращённой к экрану: стекло преломляет свет по краю
+        inner = shape.left() if self._dock == "right" else shape.right()
+        side = QLinearGradient(QPointF(inner, 0), QPointF(inner + (5 if self._dock == "right" else -5), 0))
+        side.setColorAt(0.0, QColor(255, 255, 255, int(70 * glass)))
+        side.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillPath(path, side)
+        painter.restore()
+
+        rim = QLinearGradient(shape.topLeft(), shape.bottomLeft())
+        rim.setColorAt(0.0, QColor(255, 255, 255, int(22 + 110 * glass)))
+        rim.setColorAt(0.5, QColor(255, 255, 255, int(22 + 30 * glass)))
+        rim.setColorAt(1.0, QColor(255, 255, 255, int(22 + 70 * glass)))
+        painter.setPen(QPen(rim, 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
 
     def _draw_ear(self, painter: QPainter, rect: QRectF, now: float) -> None:
         """Полоска в ушке: цвет и движение — состояние диктовки."""
