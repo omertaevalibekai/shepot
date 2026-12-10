@@ -96,7 +96,7 @@ def test_language_switch_saves_and_rebuilds_in_english(dialog):
 
 def test_search_filters_sections(dialog):
     dlg, _cfg, _path = dialog
-    dlg.search.setText("прыжок")
+    dlg.search.setText("призрак")
     visible = [k for k, b in dlg.nav.items() if not b.isHidden()]
     assert visible == ["windows"]
     dlg.search.setText("zzz")

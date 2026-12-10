@@ -56,16 +56,10 @@ DEFAULTS: dict = {
     "voice_edit": True,            # есть выделение → речь считается командой правки
     # --- Claude Code ---
     "claude_island": True,         # показывать сессии Claude Code в острове (нужны хуки)
-    "claude_reply": True,          # своя клавиша — голосовой ответ сессии Claude Code
+    "claude_reply": False,         # своя клавиша — голосовой ответ сессии Claude Code (не всем нужен Claude Code)
     "claude_reply_hotkey": "ctrl+alt+space",
-    # --- окна и проекты ---
-    "ghost": True,                 # Alt + колесо над окном — прозрачность
-    "jump": True,                  # горячая клавиша — поиск проекта и его рабочее место
-    "jump_hotkey": "win+j",
-    "jump_root": "",               # пусто = Рабочий стол\AI Projects
-    "jump_recent": {},             # путь проекта → когда открывали прыжком
-    "jump_pinned": [],             # закреплённые проекты — всегда сверху
-    "jump_options": {},            # путь проекта → что открывать (галочки)
+    # --- окна ---
+    "ghost": False,                # Alt + колесо над окном — прозрачность; выключено: перехватывает Alt + колесо везде
     # --- скриншоты в терминал ---
     "clipshot": False,             # картинка в буфере → PNG на диске + путь в буфере
     "clipshot_dir": "",            # пусто = %TEMP%\claude-shots

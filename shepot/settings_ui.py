@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from . import __version__, audio, claude_hooks, clipshot, hotkeys, i18n, ios, jump, logo, providers, secrets, startup
+from . import __version__, audio, claude_hooks, clipshot, hotkeys, i18n, ios, logo, providers, secrets, startup
 from .i18n import t
 from .polish import LANGUAGE_NAMES
 
@@ -493,7 +493,7 @@ class SettingsDialog(QDialog):
             ("engine", t("Распознавание"), t("Где ваш голос превращается в текст и какая модель его чистит."), self._engine),
             ("insert", t("Вставка"), t("Как готовый текст попадает в окно, где стоит курсор."), self._insert),
             ("claude", "Claude Code", t("Остров показывает, что делают сессии, и даёт ответить им, не открывая терминал."), self._claude),
-            ("windows", t("Окна и проекты"), t("Прозрачные окна и быстрый переход к проекту."), self._windows),
+            ("windows", t("Окна"), t("Прозрачные окна."), self._windows),
             ("shots", t("Скриншоты"), t("Чтобы Ctrl+V вставлял путь к снимку там, где картинку не вставить."), self._shots),
         ]
         for key, title, lead, build in sections:
@@ -798,17 +798,6 @@ class SettingsDialog(QDialog):
         self.ghost = self._switch("ghost")
         self._row(page, g, t("Alt + колесо — прозрачность"), self.ghost)
 
-        g = page.group(t("Прыжок в проект"), t("Открывает VS Code и Windows Terminal с вкладками Claude Code, Codex "
-                                               "и сервера и ставит окна рядом; уже открытые окна не дублирует. "
-                                               "Win + P занят Windows, поэтому по умолчанию Win + J."))
-        self.jump = self._switch("jump")
-        self.jump.toggled.connect(lambda _: self._sync())
-        self._row(page, g, t("Поиск проекта по клавише"), self.jump)
-        self.jump_capture = KeyCapture(self.cfg.get("jump_hotkey") or "win+j")
-        self.jump_key_row = self._row(page, g, t("Клавиша"), self.jump_capture)
-        self.jump_root = _line(self.cfg.get("jump_root"), str(jump.default_root()), 280)
-        self.jump_root_row = self._row(page, g, t("Папка проектов"), self.jump_root)
-
     def _shots(self, page: Page) -> None:
         g = page.group("", t("Win+Shift+S — и в буфере окажется путь к PNG вместо картинки. Тумблер есть и в "
                              "меню значка в трее, чтобы включать на ходу."))
@@ -874,8 +863,6 @@ class SettingsDialog(QDialog):
                                       }.get(method, t("Самый быстрый способ: через буфер обмена и Ctrl+V.")))
 
         ios.show_row(self.reply_row, self.claude_reply.isChecked())
-        ios.show_row(self.jump_key_row, self.jump.isChecked())
-        ios.show_row(self.jump_root_row, self.jump.isChecked())
         ios.show_row(self.clipshot_dir_row, self.clipshot.isChecked())
         ios.show_row(self.clipshot_keep_row, self.clipshot.isChecked())
 
@@ -921,25 +908,8 @@ class SettingsDialog(QDialog):
             return "ok", t("Готово. Держите {key}, пока говорите.", key=hotkeys.display(main))
         return verdict
 
-    def _jump_problem(self) -> str:
-        if not self.jump.isChecked():
-            return ""
-        text = self.jump_capture.value()
-        try:
-            binding = hotkeys.parse_binding(text)
-        except ValueError as exc:
-            return t("не получилось разобрать сочетание: {error}", error=exc)
-        if binding.raw:
-            return t("для прыжка нужно сочетание с обычной клавишей, например Win + J")
-        if binding.text == hotkeys.parse_binding(self.hotkey_capture.value()).text:
-            return t("совпадает с клавишей диктовки")
-        kind, message = hotkeys.assess(text)
-        if kind == "bad":
-            return message
-        return hotkeys.try_register(text) or ""
-
     def _reply_problem(self) -> str:
-        """Проверка клавиши ответа Claude: как у диктовки и прыжка."""
+        """Проверка клавиши ответа Claude: как у диктовки."""
         if not self.claude_reply.isChecked():
             return ""
         text = self.claude_reply_capture.value()
@@ -952,8 +922,6 @@ class SettingsDialog(QDialog):
         taken = [self.hotkey_capture.value()]
         if self.hotkey_mode.value() == "pair":
             taken.append(self.stop_capture.value())
-        if self.jump.isChecked():
-            taken.append(self.jump_capture.value())
         for other in taken:
             try:
                 if other and hotkeys.parse_binding(other).text == binding.text:
@@ -1001,7 +969,7 @@ class SettingsDialog(QDialog):
             self.accept()
 
     def _key_taken(self, close: bool, message: str) -> bool:
-        """Клавиша ответа или прыжка не годится. True — сохранить, выключив её.
+        """Клавиша ответа не годится. True — сохранить, выключив её.
 
         При закрытии окна даём выбор, иначе окно нельзя было бы закрыть, пока
         клавишу держит другая программа. При смене языка или темы — только предупреждение.
@@ -1030,12 +998,6 @@ class SettingsDialog(QDialog):
             if not self._key_taken(close, t("Клавиша ответа: {problem}", problem=reply_problem)):
                 return False
             self.claude_reply.setChecked(False)
-        jump_problem = self._jump_problem()
-        if jump_problem:
-            self._open("windows")
-            if not self._key_taken(close, t("Клавиша прыжка: {problem}", problem=jump_problem)):
-                return False
-            self.jump.setChecked(False)
 
         vocabulary = self.vocabulary.terms()
         self.cfg.update({
@@ -1076,9 +1038,6 @@ class SettingsDialog(QDialog):
             "claude_reply_hotkey": self.claude_reply_capture.value() or "ctrl+alt+space",
             "ghost": self.ghost.isChecked(),
             "check_updates": self.check_updates.isChecked(),
-            "jump": self.jump.isChecked(),
-            "jump_hotkey": self.jump_capture.value() or "win+j",
-            "jump_root": self.jump_root.text().strip(),
             "clipshot_dir": self.clipshot_dir.text().strip(),
             "clipshot_keep_days": self.clipshot_keep_days.value(),
             "voice_edit": self.voice_edit.isChecked(),

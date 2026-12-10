@@ -8,8 +8,8 @@ Voice typing for Windows in the spirit of [Whisperly](https://whisperly.io/):
 press a hotkey, say what you mean, and polished text lands in the active window,
 not a raw transcript. Works in any app that has a text field.
 
-*Shepot* (Шёпот) is Russian for "whisper". The interface is in Russian;
-dictation works in ~99 languages.
+*Shepot* (Шёпот) is Russian for "whisper". The interface is in English or
+Russian; dictation works in ~99 languages.
 
 <img src="docs/img/demo.gif" alt="Shepot island: recording with a live wave, processing, inserted" width="720">
 
@@ -34,8 +34,7 @@ dictation works in ~99 languages.
 | **Stats** | Words dictated, time saved, streak, a 30-day chart; copy it as a picture to share |
 | **Island** | A slim tab on the right screen edge that stays visible and slides out into a black capsule; drag it anywhere you like |
 | **Claude Code** | The island shows what your Claude Code sessions are doing and lets you approve commands |
-| **Ghost windows** | `Alt` + wheel over any window changes its opacity; at 30% and below clicks pass through |
-| **Project jump** | `Win+J` finds a project and opens its workspace: VS Code, Claude Code, Codex, dev server |
+| **Ghost windows** | Off by default. `Alt` + wheel over any window changes its opacity; at 30% and below clicks pass through |
 | **Screenshots to terminal** | A toggle that turns a clipboard image into a path to a PNG, so `Ctrl+V` works where an image can't be pasted |
 
 <table>
@@ -266,7 +265,7 @@ When Claude Code asks for permission, a card with the command and **Allow /
 Deny / Always** buttons ("Разрешить / Отказать / Всегда так") appears (`Enter` and `Esc` once the card is clicked).
 If there's no answer within 60 s, Claude Code asks in the terminal as usual.
 
-**Reply by voice.** Press `Ctrl+Alt+Space`, speak, press it again: the text goes
+**Reply by voice.** Turn it on in Settings → Claude Code (off by default), then press `Ctrl+Alt+Space`, speak, press it again: the text goes
 to the terminal of the session that is waiting for an answer or has just
 finished, and is sent as if you had typed it and pressed Enter. No need to
 switch windows; the terminal can be minimized or in another tab. While
@@ -297,35 +296,8 @@ a ghost window to peek: it turns solid until you let go.
 
 The wheel is caught by a low-level hook in a small helper process, so
 `Alt` + wheel no longer reaches other programs (e.g. fast scrolling in VS Code
-or zoom in Photoshop). Turn it off in Settings → "Окна и проекты".
-
-## Project jump
-
-`Win+J` opens a search over your project folders (by default
-`Desktop\AI Projects`). Each project shows its git branch, uncommitted files,
-unpushed commits, the last commit, and whether it's already open or its dev
-server is running.
-
-`Enter` opens the workspace: VS Code and a Windows Terminal with tabs for
-Claude Code, Codex and the dev server (`npm run dev`), placed side by side.
-Windows that are already open are switched to, not duplicated. Tick what to
-open right in the panel (`Alt+1…5`); the choice is remembered per project.
-`Shift+Enter` opens just a terminal, `Ctrl+P` pins a project to the top.
-
-What to open is guessed from the folder contents. You can refine it with a
-`.jump.toml` file in the project:
-
-```toml
-name    = "Shepot"               # display name
-aliases = ["шепот", "dictation"]
-open    = ["claude", "code"]     # ticked by default
-dev     = "npm run dev"          # dev server, as a terminal tab
-url     = "http://localhost:5173"
-app     = "dist/Shepot/Shepot.exe"
-```
-
-The hotkey and the projects folder are set in Settings → "Окна и проекты".
-`Win+P` is taken by Windows (second screen), hence `Win+J`.
+or zoom in Photoshop). That is why it is off by default; turn it on in
+Settings → "Окна".
 
 ## Screenshots to terminal
 
@@ -461,8 +433,6 @@ shepot/
   claude_island.py Claude Code sessions and permission cards in the island
   ghost.py         ghost windows: labels, scale, "restore all"
   ghost_hook.py    helper process with the low-level mouse hook
-  jump.py          project jump: scanning projects, opening the workspace
-  jump_panel.py    project jump window
   settings_ui.py   settings window
   history.py       dictation history storage
   history_ui.py    history window

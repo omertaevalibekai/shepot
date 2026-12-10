@@ -36,7 +36,7 @@ def _latin(text: str) -> str:
 
 
 def _looks_like(old: str, new: str) -> bool:
-    """«фигму» и «Figma», «Алибеку» и «Алибек» — одно и то же слово, а не другая мысль."""
+    """«фигму» и «Figma», «Ивану» и «Иван» — одно и то же слово, а не другая мысль."""
     a, b = _latin(old), _latin(new)
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.55
 

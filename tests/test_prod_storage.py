@@ -202,7 +202,7 @@ def dialog(home, monkeypatch):
     monkeypatch.setattr(settings_ui.audio, "list_input_devices", lambda: [(3, "USB mic")])
     i18n.set_language("ru")
     dlg = settings_ui.SettingsDialog(config.Config())
-    monkeypatch.setattr(dlg, "_jump_problem", lambda: "занята другой программой")
+    monkeypatch.setattr(dlg, "_reply_problem", lambda: "занята другой программой")
     monkeypatch.setattr(settings_ui.QMessageBox, "exec", lambda self: 0)
     return dlg, home / "config.json"
 
@@ -212,16 +212,16 @@ def _choose(monkeypatch, label):
                         lambda self: next(b for b in self.buttons() if b.text() == label))
 
 
-def test_taken_jump_key_can_be_dropped_on_close(dialog, monkeypatch):
+def test_taken_reply_key_can_be_dropped_on_close(dialog, monkeypatch):
     dlg, path = dialog
     _choose(monkeypatch, "Сохранить без этой клавиши")
     dlg._accept()
-    assert json.loads(path.read_text(encoding="utf-8"))["jump"] is False
+    assert json.loads(path.read_text(encoding="utf-8"))["claude_reply"] is False
 
 
-def test_taken_jump_key_back_keeps_window(dialog, monkeypatch):
+def test_taken_reply_key_back_keeps_window(dialog, monkeypatch):
     dlg, path = dialog
     _choose(monkeypatch, "Вернуться к настройкам")
     dlg._accept()
     assert not path.exists()
-    assert dlg._section == "windows"
+    assert dlg._section == "claude"

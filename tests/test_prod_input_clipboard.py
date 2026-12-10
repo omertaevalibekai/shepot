@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shepot import hotkeys, inserter, jump, selection
+from shepot import hotkeys, inserter, selection
 from shepot.hotkeys import RawInputHub, parse_binding
 from shepot.i18n import t
 
@@ -425,80 +425,6 @@ def test_grab_with_selection_returns_original(board, monkeypatch):
     assert inserter._pending is None and board.data == "исходный"
 
 
-# ---------------------------------------------------------------------- прыжок
-
-def test_safe_url_only_http():
-    assert jump.safe_url("http://localhost:5173") == "http://localhost:5173"
-    assert jump.safe_url("https://example.com/x") == "https://example.com/x"
-    for bad in ("file:///C:/Windows/System32/calc.exe", "C:\\evil.exe", "ms-settings:", "javascript:alert(1)",
-                "http://", ""):
-        assert jump.safe_url(bad) == ""
-
-
-def test_jump_toml_url_filtered(tmp_path):
-    folder = tmp_path / "repo"
-    folder.mkdir()
-    (folder / ".jump.toml").write_text('url = "file:///C:/Windows/notepad.exe"\napp = "run.bat"\n',
-                                       encoding="utf-8")
-    project = jump.load_project(folder, {})
-    assert project.url == "" and "web" not in project.available
-
-
-def test_safe_app_needs_consent_and_stays_inside(tmp_path):
-    folder = tmp_path / "repo"
-    (folder / "dist").mkdir(parents=True)
-    (folder / "dist" / "app.exe").write_bytes(b"")
-    (folder / "run.bat").write_text("echo", encoding="utf-8")
-    (tmp_path / "outside.exe").write_bytes(b"")
-    assert jump.safe_app(folder, "dist/app.exe") is None                  # по умолчанию выключено
-    assert jump.safe_app(folder, "dist/app.exe", allow=True) == (folder / "dist" / "app.exe").resolve()
-    assert jump.safe_app(folder, "../outside.exe", allow=True) is None
-    assert jump.safe_app(folder, str(tmp_path / "outside.exe"), allow=True) is None
-    assert jump.safe_app(folder, "run.bat", allow=True) is None
-
-
-def test_launch_does_not_start_app_by_default(tmp_path, monkeypatch):
-    folder = tmp_path / "repo"
-    folder.mkdir()
-    (folder / "app.exe").write_bytes(b"")
-    started = []
-    monkeypatch.setattr(jump, "tools", lambda: {})
-    monkeypatch.setattr(jump, "find_open", lambda _p: (0, 0))
-    monkeypatch.setattr(jump.os, "startfile", lambda p: started.append(p), raising=False)
-    project = jump.Project(path=folder, name="repo", app="app.exe", url="file:///x")
-    plan = jump.launch(project, {"web": True})
-    assert started == [] and not plan.app and not plan.web
-
-
-def test_tools_searched_once_without_freezing(monkeypatch):
-    calls = []
-    release = threading.Event()
-
-    def slow_codex():
-        calls.append(1)
-        release.wait(5)
-        return "codex.exe"
-
-    monkeypatch.setattr(jump, "_tools", {})
-    monkeypatch.setattr(jump, "_tools_lock", threading.Lock())
-    monkeypatch.setattr(jump, "_tools_fast", threading.Event())
-    monkeypatch.setattr(jump, "_tools_done", threading.Event())
-    monkeypatch.setattr(jump, "_codex_path", slow_codex)
-    monkeypatch.setattr(jump.shutil, "which", lambda name: name + ".exe")
-    worker = threading.Thread(target=jump.tools)
-    worker.start()
-    while not calls:
-        time.sleep(0.005)
-    began = time.monotonic()
-    second = jump.tools()                        # поиск уже идёт: не ждём codex
-    assert time.monotonic() - began < 1
-    assert second["git"] == "git.exe" and second["codex"] is None
-    release.set()
-    worker.join(5)
-    assert jump.tools()["codex"] == "codex.exe"
-    assert len(calls) == 1
-
-
 # -------------------------------------------------------------- фокус панелей
 
 @pytest.fixture
@@ -537,17 +463,3 @@ def test_edit_panel_focus_ok_without_retry(qapp, monkeypatch):
     panel._check_focus(retry=True)
     assert forced == [] and not panel._focus_lost
 
-
-def test_jump_panel_ignores_digits_until_click(qapp, monkeypatch):
-    from shepot import jump_panel
-    panel = jump_panel.JumpPanel()
-    monkeypatch.setattr(selection, "foreground_window", lambda: 0)
-    monkeypatch.setattr(selection, "force_foreground", lambda hwnd: None)
-    monkeypatch.setattr(jump_panel.QTimer, "singleShot", lambda _ms, fn: fn())
-    panel.isVisible = lambda: True
-    panel._check_focus(retry=True)
-    assert panel._focus_lost
-    from PySide6.QtCore import QEvent, Qt
-    from PySide6.QtGui import QKeyEvent
-    event = QKeyEvent(QEvent.KeyPress, Qt.Key_1, Qt.AltModifier, "1")
-    assert panel.eventFilter(panel.field, event) is True

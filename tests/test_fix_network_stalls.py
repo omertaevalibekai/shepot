@@ -93,7 +93,7 @@ def controller(monkeypatch, tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
-    from shepot import app as A, claude_bridge, config, history, inserter, jump, stats
+    from shepot import app as A, claude_bridge, config, history, inserter, stats
 
     monkeypatch.setattr(errlog, "LOG_PATH", tmp_path / "errors.log")
     monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
@@ -129,7 +129,6 @@ def controller(monkeypatch, tmp_path):
 
     monkeypatch.setattr(A, "HotkeyManager", FakeKeys)
     monkeypatch.setattr(A.audio, "Recorder", FakeRecorder)
-    monkeypatch.setattr(jump, "warm_tools", lambda: None)
     monkeypatch.setattr(providers, "warm", lambda cfg: None)
     monkeypatch.setattr(providers, "missing_key", lambda cfg: None)
 

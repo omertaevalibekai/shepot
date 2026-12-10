@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 import os
 
 from . import (
-    audio, clipshot, errlog, ghost, hotkeys, inserter, island_place, jump, learn, polish, providers,
+    audio, clipshot, errlog, ghost, hotkeys, inserter, island_place, learn, polish, providers,
     claude_reply, context, live, logo, selection, stats, stt, updates,
 )
 from .config import Config
@@ -28,7 +28,6 @@ from .hotkeys import HotkeyManager
 from . import claude_bridge, ios
 from .claude_island import ClaudeIsland
 from .edit_panel import EditPanel
-from .jump_panel import JumpPanel
 from .hud import Hud
 from .i18n import language, set_language, t
 from .settings_ui import SettingsDialog, mode_labels, tone_labels
@@ -126,12 +125,9 @@ class Controller(QObject):
     selectionFound = Signal(str)
     editReady = Signal(str)
     termsLearned = Signal(list)
-    requestJump = Signal()
     requestReply = Signal()
     replySent = Signal(str)
     replyFailed = Signal(str)
-    jumpStep = Signal(str)
-    jumpDone = Signal(int)
 
     def __init__(self, app: QApplication) -> None:
         super().__init__()
@@ -187,19 +183,6 @@ class Controller(QObject):
         self._history_dialog: HistoryDialog | None = None
         self._stats_dialog: StatsDialog | None = None
 
-        # прыжок в проект: своя клавиша, отдельная от диктовки
-        self.jump_keys = HotkeyManager(
-            on_press=self.requestJump.emit, on_release=lambda: None, on_cancel=lambda: None,
-        )
-        self.jump_panel = JumpPanel()
-        self.jump_panel.chosen.connect(self._jump_to)
-        self.jump_panel.optionsChanged.connect(self._jump_options)
-        self.jump_panel.pinToggled.connect(self._jump_pin)
-        self.requestJump.connect(self.open_jump)
-        self.jumpStep.connect(self._jump_progress)
-        self.jumpDone.connect(self._jump_finished)
-        self._jumping: dict | None = None
-        jump.warm_tools()                      # codex ищется около секунды — заранее
         self.ghost = ghost.Ghost(parent=self, dictation_hud=self.hud)
 
         self.clipshot = clipshot.Watcher(self.cfg, parent=self)
@@ -293,9 +276,6 @@ class Controller(QObject):
         self.retry_action.triggered.connect(self.retry_failed)
         menu.addAction(self.retry_action)
 
-        self.jump_action = QAction(t("Прыжок в проект…"), menu)
-        self.jump_action.triggered.connect(self.open_jump)
-        menu.addAction(self.jump_action)
         menu.addSeparator()
 
         mode_menu = menu.addMenu(t("Режим"))
@@ -423,24 +403,9 @@ class Controller(QObject):
                 )
             return False
         finally:
-            self._apply_jump_key(announce)
             self._apply_reply_key(announce)
         self._update_tooltip()
         return True
-
-    def _apply_jump_key(self, announce: bool) -> None:
-        if not self.cfg.get("jump"):
-            self.jump_keys.stop()
-            return
-        key = self.cfg.get("jump_hotkey") or "win+j"
-        try:
-            self.jump_keys.apply(key, "ptt", "")
-        except Exception as exc:
-            _log_edit({"jump_hotkey": str(exc)})
-            if announce:
-                QMessageBox.warning(None, t(APP_TITLE), t("Не удалось назначить клавишу прыжка: {error}", error=exc))
-            return
-        self.jump_action.setText(t("Прыжок в проект…") + "\t" + hotkeys.display(key))
 
     def _apply_reply_key(self, announce: bool) -> None:
         if not self.cfg.get("claude_reply"):
@@ -475,74 +440,6 @@ class Controller(QObject):
         if not self.recorder.is_recording:
             self._reply = None
             self.reply_keys.notify_stopped()
-
-    # ------------------------------------------------------------ прыжок
-    def open_jump(self) -> None:
-        if self.jump_panel.isVisible():
-            self.jump_panel.close_panel()          # повторное нажатие закрывает
-            return
-        root = Path(self.cfg.get("jump_root") or str(jump.default_root()))
-        projects = jump.scan(root, self.cfg.get("jump_recent") or {}, self.cfg.get("jump_pinned") or [])
-        if not projects:
-            self._show_error(t("Нет проектов в папке {folder}", folder=root))
-            return
-        self.jump_panel.open(projects, self.cfg.get("jump_options") or {},
-                             self.cfg.get("jump_pinned") or [], root.name)
-
-    def _jump_options(self, key: str, options: dict) -> None:
-        saved = dict(self.cfg.get("jump_options") or {})
-        saved[key] = options
-        self._set("jump_options", saved)
-
-    def _jump_pin(self, key: str) -> None:
-        pinned = list(self.cfg.get("jump_pinned") or [])
-        if key in pinned:
-            pinned.remove(key)
-        else:
-            pinned.append(key)
-        self._set("jump_pinned", pinned)
-
-    def _jump_to(self, project, options: dict, terminal_only: bool) -> None:
-        try:
-            plan = jump.start(project, options, terminal_only,
-                              on_step=self.jumpStep.emit, on_done=self.jumpDone.emit)
-        except OSError as exc:
-            self._show_error(t("Не открылось: {error}", error=exc))
-            return
-        recent = dict(self.cfg.get("jump_recent") or {})
-        recent[str(project.path)] = time.time()
-        # помним последние 30 проектов
-        self._set("jump_recent", dict(sorted(recent.items(), key=lambda kv: kv[1])[-30:]))
-        self._jumping = {"project": project, "plan": plan, "done": set()}
-        self._jump_progress()
-
-    def _jump_progress(self, part: str = "") -> None:
-        state = self._jumping
-        if not state or not self.cfg.get("hud"):
-            return
-        if part:
-            state["done"].add(part)
-        names = {"code": "VS Code", "terminal": t("терминал")}
-        steps = [names[p] + (" ✓" if p in state["done"] else " …") for p in state["plan"].parts]
-        if state["plan"].web:
-            steps.append(t("браузер") + " ✓")
-        message = " · ".join([state["project"].name] + steps)
-        self.hud.show_state("processing", message)
-
-    def _jump_finished(self, count: int) -> None:
-        state, self._jumping = self._jumping, None
-        if not state or not self.cfg.get("hud"):
-            return
-        plan, project = state["plan"], state["project"]
-        if not plan.parts:
-            text = f"{project.name} · " + (t("ничего не отмечено") if not plan.web else t("браузер"))
-        elif "reuse" in (plan.editor, plan.terminal) and "new" not in (plan.editor, plan.terminal):
-            text = f"{project.name} · " + t("переключился")
-        elif count < len(plan.parts):
-            text = f"{project.name} · " + t("открываю дольше обычного")
-        else:
-            text = f"{project.name} · " + (t("1 окно готово") if count == 1 else t("{count} окна готовы", count=count))
-        self.hud.show_state("done", text, hide_after=2.4, hint=project.branch)
 
     # ------------------------------------------------------------------ поток
     def toggle_dictation(self) -> None:
@@ -1117,7 +1014,6 @@ class Controller(QObject):
             return
         self.cancel_dictation()
         self.hotkeys.stop()                    # чтобы поле записи клавиш не срабатывало
-        self.jump_keys.stop()
         self.reply_keys.stop()
         dialog = SettingsDialog(self.cfg, focus_keys=focus_keys)
         self._settings_dialog = dialog
@@ -1127,7 +1023,6 @@ class Controller(QObject):
         if accepted:
             if set_language(self.cfg.get("ui_language")) != self._menu_language:
                 self._build_menu()                     # язык сменился — меню значка заново
-                self._apply_jump_key(False)
             self._sync_menu()
             self._warm_up()
 
@@ -1188,7 +1083,6 @@ class Controller(QObject):
     def quit(self) -> None:
         self.clipshot.set_enabled(False)
         self.hotkeys.stop()
-        self.jump_keys.stop()
         self.reply_keys.stop()
         self.ghost.stop()                      # помощник вернёт окна непрозрачными
         self.claude_bridge.stop()
